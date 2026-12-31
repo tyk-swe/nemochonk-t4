@@ -151,6 +151,27 @@ followed follow(const toy_vocab & tv, const std::vector<int32_t> & prompt, const
     return f;
 }
 
+void test_byte_match() {
+    toy_vocab tv;
+    const std::string prefix = "alpha\nb\"cdefghi";
+    std::vector<int32_t> hist = tv.enc(prefix + "3456");
+    hist.push_back(2);
+    hist.push_back(tv.v.args_id);
+    auto call = tv.enc("{\"data\":\"" + json_escape(prefix));
+    hist.insert(hist.end(), call.begin(), call.end());
+    nc::json_lookup lookup(&tv.v, &hist);
+    lookup.begin();
+    std::vector<int32_t> draft;
+    int32_t match = 0;
+    check(!lookup.propose(-1, 0, 4, draft, match), "no token anchor by default");
+    tv.v.match_bytes = true;
+    lookup.begin();
+    check(lookup.propose(-1, 0, 4, draft, match) && draft == tv.enc("3456") && match >= 4,
+          "recover an unescaped suffix without a token anchor");
+    const auto indent = tv.enc("    if");
+    check(!indent.empty() && tv.v.bytes[indent.back()] == " if", "reserve the final indentation space");
+}
+
 void test_follow() {
     toy_vocab         tv;
     const std::string file = FILE_TEXT;
@@ -351,6 +372,7 @@ void test_decode() {
 
 int main() {
     test_vocab();
+    test_byte_match();
     test_follow();
     test_decode();
     if (g_fail == 0) {

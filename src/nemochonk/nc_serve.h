@@ -144,6 +144,7 @@ struct serve_options {
     int64_t              snapshot_every = 4096;  // a restore point every n inputs of a long prompt too (0: only at
                                                  // len(prompt) - 1)
     int64_t              snapshot_written = 0;   // a restore point every n written tokens too (0: none)
+    int64_t              snapshot_tail = 0;      // tokens before a long prompt's end (0: no extra point)
     int32_t              turn_id        = -1;    // the turn token (<|im_start|>): points at the prompt's root and
                                                  // last turn (-1: none)
     int                  keep_max       = 0;     // conversations set aside besides the live one (0: none; PAUSE
@@ -382,8 +383,9 @@ class serve_session {
     serve_session & operator=(const serve_session &) = delete;
 
     // Writes the start lines, answers until QUIT or the end of input, and returns the exit code: 0, or 1 when `out`
-    // failed (the server is gone). The reader thread has ended by then, except after a failed `out`: it is detached,
-    // blocked on `in`, and the caller should end the process.
+    // failed (the server is gone). An embedded caller's input must let a pending read finish on failure. The
+    // reader then joins before run() returns or throws. Only a failed CLI may leave a reader blocked on std::cin
+    // as the process exits.
     int run();
 
   private:

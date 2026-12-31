@@ -155,6 +155,42 @@ void test_picture_reuse_cap() {
     check(nc::picture_reuse_cap(p2, p2_span) == 30, "changed span_len caps at picture start");
 }
 
+void test_prompt_tail() {
+    mock_backend be;
+    nc::convo_options opt;
+    opt.every = 4096;
+    opt.tail_tokens = 64;
+    nc::convo cv(be, opt, [](const std::string &) {});
+    std::vector<int32_t> ids(5120, 7);
+    std::vector<int64_t> snaps;
+    auto read_prompt = [&](const nc::convo_marks & marks = {}) {
+        const int64_t reused = cv.prepare(ids, marks, snaps, false, {});
+        nc::append_options ao{};
+        ao.snap_at = snaps;
+        const auto ar = be.append(cv.seq(), {(int64_t) ids.size() - reused, ids.data() + reused, nullptr}, ao);
+        cv.read(ids, reused, ar.n_done, ar.snaps);
+        return reused;
+    };
+    check(read_prompt() == 0, "initial long text");
+    ids[5100] = 8;
+    check(read_prompt() == 5056, "revision of the instruction after a large file");
+    ids[5100] = 9;
+    check(read_prompt() == 5100, "next revision reuses the exact branch point");
+    ids[4992] = 8;
+    check(read_prompt() == 4864, "a longer edit can use the farther restore point");
+    ids[4992] = 9;
+    check(read_prompt() == 4992, "learn the boundary of a longer edit");
+    ids.resize(5250, 9);
+    check(read_prompt() == 5120, "normal incremental append");
+    check(std::find(snaps.begin(), snaps.end(), 5186) == snaps.end(), "no extra split in a short append");
+    ids.resize(7200, 10);
+    nc::convo_marks mk;
+    mk.tail = 7101;
+    read_prompt(mk);
+    ids[7190] = 11;
+    check(read_prompt() == 7101, "explicit prompt tail takes precedence");
+}
+
 void test_convo_picture_prefix_reuse() {
     mock_backend be;
     nc::convo_options opt;
@@ -334,6 +370,7 @@ void test_picture_needs_encode_and_cache() {
 int main() {
     test_nested_thread_pool();
     test_picture_reuse_cap();
+    test_prompt_tail();
     test_convo_picture_prefix_reuse();
     test_convo_picture_boundary_points();
     test_picture_needs_encode_and_cache();

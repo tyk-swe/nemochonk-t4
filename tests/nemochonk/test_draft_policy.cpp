@@ -141,13 +141,14 @@ class MockDraftBackend final : public nc::backend {
 
 void run_sampled_propose_case(bool use_nucleus, const std::vector<float> & step_ps,
                               int32_t n_max, int32_t n_free, float p_min, bool prog_conf,
-                              nc::draft_proposal & out, uint64_t & rng_after) {
+                              nc::draft_proposal & out, uint64_t & rng_after,
+                              bool t4 = false, float temperature = 0.8f) {
     MockDraftBackend be(8u);
     be.enable_nucleus = use_nucleus;
     be.step_p_top     = step_ps;
 
     nc::sampling_params sp;
-    sp.temperature = 0.8f;
+    sp.temperature = temperature;
     sp.top_k       = 4;
     sp.top_p       = 1.0f;
     sp.min_p       = 0.0f;
@@ -168,6 +169,7 @@ void run_sampled_propose_case(bool use_nucleus, const std::vector<float> & step_
     q.q_smp            = &smp;
     q.rng              = &rng;
     q.progressive_conf = prog_conf;
+    q.t4_conf          = t4;
 
     nc::mtp_drafter dr;
     dr.propose(q, out);
@@ -181,6 +183,24 @@ void run_sampled_propose_case(bool use_nucleus, const std::vector<float> & step_
 }
 
 void test_sampled_mtp_confidence_boundaries() {
+    // For both backends check the exact number of head evaluations, the
+    // retained drafts, and the RNG position after a rejected proposal.
+    auto check_t4 = [](const std::vector<float> & ps, int n_free, float temp, size_t kept, int steps) {
+        nc::draft_proposal nucleus, full;
+        uint64_t rn = 0, rf = 0;
+        run_sampled_propose_case(true, ps, 4, n_free, 0.5f, false, nucleus, rn, true, temp);
+        run_sampled_propose_case(false, ps, 4, n_free, 0.5f, false, full, rf, true, temp);
+        check(nucleus.tokens.size() == kept && nucleus.tokens == full.tokens, "T4 sampled tokens");
+        check(nucleus.steps_run == steps && full.steps_run == steps, "T4 head step count");
+        check(rn == rf, "T4 nucleus and full-row RNG states agree");
+    };
+    check_t4({0.31f, 0.98f}, 0, 0.1f, 0, 1);
+    check_t4({0.32f, 0.98f}, 0, 0.1f, 1, 1);
+    check_t4({0.99f, 0.99f}, 0, 0.8f, 1, 1);
+    check_t4({0.01f, 0.01f}, 2, 0.1f, 2, 2);
+    check_t4({0.95f, 0.98f, 0.69f}, 0, 0.1f, 2, 3);
+    check_t4({0.95f, 0.98f, 0.9f, 0.89f}, 0, 0.1f, 3, 4);
+
     // Direct helper boundary checks
     check(nc::sampled_mtp_step_min_p(0, 0.90f, false) == 0.90f, "default step 0 honours p_min=0.90");
     check(nc::sampled_mtp_step_min_p(2, 0.00f, false) == 0.00f, "default step 2 honours p_min=0.00");

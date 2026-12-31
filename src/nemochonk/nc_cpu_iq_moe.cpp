@@ -10,7 +10,7 @@
 //         - IQ3_S: two 512B nibble tables in 16 ZMM registers (8 vpermi2b look up all 64 indices, 0 gathers) + vpdpwssd
 //         - IQ3_XXS: 256 12-bit code words in 8 ZMM registers (vpermi2w + vpmultishiftqb, 0 gathers) + vpdpwssd
 //         - IQ2_S / IQ2_XS / IQ2_XXS / IQ4_XS: 64-element 512-bit VNNI (vpdpwssd + masked sign negation)
-//     * AVX-512 BW + VNNI without VBMI (Skylake-SP / Cascade Lake), IQ3_S only, opt-in (MAYA_NC_IQ_CPU_TIER=avx512bw):
+//     * AVX-512 BW + VNNI without VBMI (Skylake-SP / Cascade Lake), Maya-S and Maya-M, opt-in (MAYA_NC_IQ_CPU_TIER=avx512bw):
 //       the grid as 16-bit words in 16 ZMM registers (8 vpermi2w per 32 indices), bit-identical to AVX2
 //     * AVX2 + FMA + AVX-VNNI (Intel Alder Lake / Raptor Lake) & AVX2 + FMA (Zen 2/3/4, Haswell+):
 //         - Single q8_K accumulator per 256-elem superblock (zero intra-block horizontal shuffles)
@@ -37,6 +37,14 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
+#if defined(__linux__)
+#include <condition_variable>
+#include <pthread.h>
+#include <sched.h>
+#include <thread>
+#endif
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -203,6 +211,7 @@ struct IqTabs {
     alignas(64) uint8_t  ctrl3[8][32];      // IQ3_XXS chunk c sign shuffle control
     alignas(64) uint8_t  ctrl2[8][32];      // IQ2_XXS chunk c sign shuffle control (kPos order)
     alignas(64) uint8_t  wctl2s[8][32];     // IQ2_S / IQ2_XS chunk c scale shuffle control
+    alignas(64) uint16_t w3x[256];           // IQ3_XXS levels in nibble pairs for BW-only VNNI
     alignas(64) uint16_t code3x[256];       // IQ3_XXS 4x3-bit level codes (for AVX-512 vpermi2w)
     alignas(64) uint8_t  nib3s_a[512];      // IQ3_S bytes 0,1 packed as nibbles
     alignas(64) uint8_t  nib3s_b[512];      // IQ3_S bytes 2,3 packed as nibbles
@@ -215,7 +224,6 @@ struct IqTabs {
     alignas(64) uint8_t  fld2x[64];         // AVX-512 IQ2_XXS vpmultishiftqb offsets
     alignas(64) uint16_t pidx3x[2][32];     // AVX-512 IQ3_XXS 64-val group permute indices
     alignas(64) uint16_t swi2s[4][32];      // AVX-512 IQ2_S / IQ2_XS scale word indices
-    alignas(64) uint8_t  qhb2s[64];         // AVX-512 IQ2_S qh byte permute
     alignas(64) uint16_t qhs2s[32];         // AVX-512 IQ2_S qh shift counts
     alignas(64) uint16_t isi4x[4][32];      // AVX-512 IQ4_XS scale word indices
     bool ok_3s = true;
@@ -240,7 +248,7 @@ struct IqTabs {
         }
         static const int lx[8] = {4, 12, 20, 28, 36, 44, 52, 62};
         for (int i = 0; i < 256; ++i) {
-            int v = 0;
+            int v = 0, word = 0;
             for (int k = 0; k < 4; ++k) {
                 const int b = (int) ((iq3xxs_grid[i] >> (8 * k)) & 255u);
                 int l = -1;
@@ -249,8 +257,10 @@ struct IqTabs {
                 }
                 if (l < 0) { ok_3x = false; l = 0; }
                 v |= l << (3 * k);
+                word |= l << (8 * (k & 1) + 4 * (k >> 1));
             }
             code3x[i] = (uint16_t) v;
+            w3x[i] = (uint16_t) word;
         }
         for (int i = 0; i < 512; ++i) {
             const uint32_t g = iq3s_grid[i];
@@ -280,7 +290,6 @@ struct IqTabs {
             bit512[b] = (uint8_t) (8 * ((b / 8) % 4) + b % 8);
             fld3x[b]  = (uint8_t) ((b % 8) < 4 ? 7 * (b % 8) : 0);
             fld2x[b]  = (uint8_t) ((b % 8) < 4 ? 32 + 7 * (b % 8) : 0);
-            qhb2s[b]  = (uint8_t) (b / 8);
         }
         for (int w = 0; w < 32; ++w) { qhs2s[w] = (uint16_t) (2 * (w % 4)); }
         for (int h = 0; h < 2; ++h) {
@@ -2161,21 +2170,22 @@ DEFINE_AVX2_Q8K_TIER(vnni, "avx2,fma,f16c,avxvnni", true)
 // ============================================================================
 namespace avx512z {
 
+#define NC_BW_ATTR NC_IQ_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")
 #define NC_Z512_ATTR NC_IQ_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512bitalg,avx512vnni,avx2,fma,f16c")
 
-NC_Z512_ATTR NC_IQ_FI __m256i fold512(__m512i a) {
+NC_BW_ATTR NC_IQ_FI __m256i fold512(__m512i a) {
     return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
 }
-NC_Z512_ATTR NC_IQ_FI float f16_hw(uint16_t h) {
+NC_BW_ATTR NC_IQ_FI float f16_hw(uint16_t h) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
 }
-NC_Z512_ATTR NC_IQ_FI float hsum256(__m256 x) {
+NC_BW_ATTR NC_IQ_FI float hsum256(__m256 x) {
     __m128 r = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
     r = _mm_add_ps(r, _mm_movehl_ps(r, r));
     r = _mm_add_ss(r, _mm_movehdup_ps(r));
     return _mm_cvtss_f32(r);
 }
-NC_Z512_ATTR NC_IQ_FI __m256i tab4_64(const uint64_t * t, unsigned i0, unsigned i1, unsigned i2, unsigned i3) {
+NC_BW_ATTR NC_IQ_FI __m256i tab4_64(const uint64_t * t, unsigned i0, unsigned i1, unsigned i2, unsigned i3) {
     const __m128i lo = _mm_set_epi64x((long long) t[i1], (long long) t[i0]);
     const __m128i hi = _mm_set_epi64x((long long) t[i3], (long long) t[i2]);
     return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
@@ -2250,7 +2260,7 @@ void rows_iq3s_z(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, 
 }
 
 // ---- IQ3_XXS: 4 vpermi2w look up 32 indices in 8 ZMM registers (0 gathers!) + vpdpwssd ----
-NC_Z512_ATTR NC_IQ_FI __m512i lookup4_w(const __m512i T[8], __m512i idx) {
+NC_BW_ATTR NC_IQ_FI __m512i lookup4_w(const __m512i T[8], __m512i idx) {
     const __m512i r0 = _mm512_permutex2var_epi16(T[0], idx, T[1]);
     const __m512i r1 = _mm512_permutex2var_epi16(T[2], idx, T[3]);
     const __m512i r2 = _mm512_permutex2var_epi16(T[4], idx, T[5]);
@@ -2321,10 +2331,14 @@ void rows_iq3xxs_z(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y
 
 // ---- IQ2_S (B=82, K=0.125f): 64-elem VNNI ----
 template <int NT, bool CheckNz>
-NC_Z512_ATTR
+NC_BW_ATTR
 void rows_iq2s_z(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys, int r0, int r1) {
     const IqTabs & T = iq_tabs();
-    const __m512i qhb  = _mm512_load_si512(T.qhb2s);
+    // Each qh byte supplies four 2-bit high parts. Replicate it in the
+    // high byte of four words with BW shuffles, avoiding a VBMI dependency.
+    const __m512i qhb = _mm512_set_epi64(
+        0x0780078007800780LL, 0x0680068006800680LL, 0x0580058005800580LL, 0x0480048004800480LL,
+        0x0380038003800380LL, 0x0280028002800280LL, 0x0180018001800180LL, 0x0080008000800080LL);
     const __m512i qhs  = _mm512_load_si512(T.qhs2s);
     const __m512i zero = _mm512_setzero_si512();
     const __m128i k0f  = _mm_set1_epi8(0x0F), one8 = _mm_set1_epi8(1);
@@ -2340,8 +2354,8 @@ void rows_iq2s_z(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, 
             const uint8_t * blk = rp + (size_t) sb * 82u;
             _mm_prefetch(reinterpret_cast<const char *>(blk + 328), _MM_HINT_T0);
             const __m512i qs16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(blk + 2)));
-            const __m512i qh   = _mm512_castsi128_si512(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(blk + 66)));
-            const __m512i hw   = _mm512_maskz_permutexvar_epi8(0xAAAAAAAAAAAAAAAAULL, qhb, qh);
+            const __m512i qh   = _mm512_set1_epi64((long long) le64(blk + 66));
+            const __m512i hw   = _mm512_shuffle_epi8(qh, qhb);
             const __m512i hi   = _mm512_and_si512(_mm512_srlv_epi16(hw, qhs), _mm512_set1_epi16(0x300));
             _mm512_store_si512(ix, _mm512_or_si512(qs16, hi));
             const __m128i s8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(blk + 74));
@@ -2659,14 +2673,14 @@ void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, in
 
 #if defined(NC_IQ_HAS_AVX512)
 // ============================================================================
-// AVX-512 BW + VL + DQ + VNNI without VBMI (Intel Skylake-SP / Cascade Lake): IQ3_S only, everything else -> AVX2.
+// AVX-512 BW + VL + DQ + VNNI without VBMI (Intel Skylake-SP / Cascade Lake): IQ3_S, IQ3_XXS and multi-token IQ2_S.
 // Grid lookup: the 512 IQ3_S grid entries (4 bytes, each <= 15) are kept as 16-bit words in 16 ZMM registers;
 // 8 vpermi2w + 7 mask blends look up 32 9-bit indices. Integer sums are identical to the AVX2 kernel's and fold512
 // reproduces its 8 int32 lanes, so the float accumulation (cvt, fmadd, hsum256) and the result are bit-identical.
 // ============================================================================
 namespace avx512bw {
 
-#define NC_BW_ATTR NC_IQ_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")
+
 
 NC_BW_ATTR NC_IQ_FI __m256i fold512(__m512i a) {
     return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
@@ -2750,35 +2764,114 @@ void rows_iq3s_bw(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y,
     }
 }
 
+// Each IQ3_XXS block contains 64 grid indices and eight words of four
+// 7-bit signs + one 4-bit scale. Expand four signs in parallel, restoring
+// the eighth (even parity) bit of each byte with two nibble lookups.
+NC_BW_ATTR NC_IQ_FI __m256i restore_signs(__m256i v) {
+    const __m256i x = _mm256_or_si256(
+        _mm256_or_si256(_mm256_and_si256(v, _mm256_set1_epi32(127)),
+                        _mm256_and_si256(_mm256_slli_epi32(v, 1), _mm256_set1_epi32(0x7f00))),
+        _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(v, 2), _mm256_set1_epi32(0x7f0000)),
+                        _mm256_and_si256(_mm256_slli_epi32(v, 3), _mm256_set1_epi32(0x7f000000))));
+    const __m256i parity = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0,-128,-128,0,-128,0,0,-128,-128,0,0,-128,0,-128,-128,0));
+    const __m256i nib = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi16(x, 4)),
+                                         _mm256_set1_epi8(15));
+    return _mm256_or_si256(x, _mm256_shuffle_epi8(parity, nib));
+}
+
+template <int NT, bool CheckNz>
 NC_BW_ATTR
-void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,
-                  const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {
-    if (type != T_IQ3_S) {
-        avx2::base::dispatch_q8k<false>(type, w, rb, k, r0, r1, acts, c, ys, check_nz);
-        return;
-    }
-    const int nb = k >> 8;
-    const IqQ8K * yp[4];
-    for (int i = 0; i < c; ++i) { yp[i] = reinterpret_cast<const IqQ8K *>(acts[i]); }
-    if (check_nz) {
-        switch (c) {
-            case 1: rows_iq3s_bw<1, true>(w, rb, nb, yp, ys, r0, r1); break;
-            case 2: rows_iq3s_bw<2, true>(w, rb, nb, yp, ys, r0, r1); break;
-            case 3: rows_iq3s_bw<3, true>(w, rb, nb, yp, ys, r0, r1); break;
-            default: rows_iq3s_bw<4, true>(w, rb, nb, yp, ys, r0, r1); break;
+void rows_iq3xxs_bw(const uint8_t * w, size_t rb, int nb, const IqQ8K * const * y, float * const * ys, int r0, int r1) {
+    const IqTabs & T = iq_tabs();
+    __m512i table[8];
+    for (int j = 0; j < 8; ++j) { table[j] = _mm512_load_si512(T.w3x + 32 * j); }
+    const __m512i levels = _mm512_set4_epi32(0, 0, 0x3e342c24, 0x1c140c04);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t * rp = w + (size_t) r * rb;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) { accf[t] = _mm256_setzero_ps(); }
+        for (int sb = 0; sb < nb; ++sb) {
+            if constexpr (CheckNz) {
+                int any = 0;
+                for (int t = 0; t < NT; ++t) { any |= y[t][sb].nz; }
+                if (!any) { continue; }
+            }
+            const uint8_t * blk = rp + (size_t) sb * 98u;
+            _mm_prefetch(reinterpret_cast<const char *>(blk + 392), _MM_HINT_T0);
+            const __m256i aux = avx2::ld256(blk + 66);
+            alignas(32) uint64_t signs[4];
+            _mm256_store_si256(reinterpret_cast<__m256i *>(signs), restore_signs(aux));
+            __m512i acc[NT];
+            for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_si512(); }
+            for (int h = 0; h < 2; ++h) {
+                const __m512i idx = _mm512_cvtepu8_epi16(avx2::ld256(blk + 2 + h * 32));
+                const __m512i words = avx512z::lookup4_w(table, idx);
+                for (int half = 0; half < 2; ++half) {
+                    const int p = 2 * h + half;
+                    const __m256i v = half ? _mm512_extracti64x4_epi64(words, 1) : _mm512_castsi512_si256(words);
+                    const __m512i g = _mm512_shuffle_epi8(levels, expand16(v));
+                    const int s0 = blk[69 + 8 * p] >> 4, s1 = blk[73 + 8 * p] >> 4;
+                    const __m512i scale = _mm512_mask_loadu_epi16(
+                        _mm512_load_si512(T.s512[s0]), (__mmask32) 0xffff0000u, T.s512[s1]);
+                    for (int t = 0; t < NT; ++t) {
+                        const __m512i x = _mm512_load_si512(y[t][sb].qs + p * 64);
+                        const __m512i sx = _mm512_mask_sub_epi8(x, signs[p], _mm512_setzero_si512(), x);
+                        acc[t] = _mm512_dpwssd_epi32(acc[t], _mm512_maddubs_epi16(g, sx), scale);
+                    }
+                }
+            }
+            const float d = f16_hw(le16(blk));
+            for (int t = 0; t < NT; ++t) {
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * y[t][sb].d), _mm256_cvtepi32_ps(fold512(acc[t])), accf[t]);
+            }
         }
-    } else {
-        switch (c) {
-            case 1: rows_iq3s_bw<1, false>(w, rb, nb, yp, ys, r0, r1); break;
-            case 2: rows_iq3s_bw<2, false>(w, rb, nb, yp, ys, r0, r1); break;
-            case 3: rows_iq3s_bw<3, false>(w, rb, nb, yp, ys, r0, r1); break;
-            default: rows_iq3s_bw<4, false>(w, rb, nb, yp, ys, r0, r1); break;
-        }
+        for (int t = 0; t < NT; ++t) { ys[t][r - r0] = 0.25f * hsum256(accf[t]); }
     }
 }
 
-#undef NC_BW_ATTR
+NC_BW_ATTR
+void dispatch_q8k(uint32_t type, const uint8_t * w, size_t rb, int k, int r0, int r1,
+                  const uint8_t * const * acts, int c, float * const * ys, bool check_nz) {
+    // The AVX2 single-token IQ2_S loop interleaves two rows. Keep that
+    // path for decode. Wider batches amortize the BW lookup across tokens.
+    if (type != T_IQ3_S && type != T_IQ3_XXS && !(type == T_IQ2_S && c > 1)) {
+        for (int i = 0; i < c; i += 4) {
+            avx2::base::dispatch_q8k<false>(type, w, rb, k, r0, r1, acts + i, std::min(4, c - i), ys + i, check_nz);
+        }
+        return;
+    }
+    const int nb = k >> 8;
+    const IqQ8K * yp[8];
+    for (int i = 0; i < c; ++i) { yp[i] = reinterpret_cast<const IqQ8K *>(acts[i]); }
+    auto run = [&](auto count, auto nz) {
+        constexpr int n = decltype(count)::value;
+        constexpr bool skip = decltype(nz)::value;
+        if (type == T_IQ2_S) { avx512z::rows_iq2s_z<n, skip>(w, rb, nb, yp, ys, r0, r1); }
+        else if (type == T_IQ3_XXS) { rows_iq3xxs_bw<n, skip>(w, rb, nb, yp, ys, r0, r1); }
+        else { rows_iq3s_bw<n, skip>(w, rb, nb, yp, ys, r0, r1); }
+    };
+    auto dispatch = [&](auto count) {
+        if (check_nz) { run(count, std::true_type{}); }
+        else { run(count, std::false_type{}); }
+    };
+    switch (c) {
+        case 1: dispatch(std::integral_constant<int, 1>{}); break;
+        case 2: dispatch(std::integral_constant<int, 2>{}); break;
+        case 3: dispatch(std::integral_constant<int, 3>{}); break;
+        case 4: dispatch(std::integral_constant<int, 4>{}); break;
+        case 5: dispatch(std::integral_constant<int, 5>{}); break;
+        case 6: dispatch(std::integral_constant<int, 6>{}); break;
+        case 7: dispatch(std::integral_constant<int, 7>{}); break;
+        case 8: dispatch(std::integral_constant<int, 8>{}); break;
+    }
+}
+
 }  // namespace avx512bw
+
+#include "nc_cpu_iq_prefill.inc"
+
+#undef NC_BW_ATTR
 #endif  // NC_IQ_HAS_AVX512
 
 // ============================================================================
@@ -2954,9 +3047,9 @@ IqCpuOps resolve_iq_ops() {
     const IqCpuOps ops_bw512 = {
         "AVX-512-BW+VNNI", avx2::quant_q8k, avx2::quant_q80,
         avx512bw::dispatch_q8k, rows_q80_scalar,
-        avx2::clamped_relu2_vec, avx2::f32_axpy, 4, 4,
+        avx2::clamped_relu2_vec, avx2::f32_axpy, 8, 8,
     };
-    const bool bw_ok = f.avx512_bw && iq_tabs().ok_3s;
+    const bool bw_ok = f.avx512_bw && iq_tabs().ok_3s && iq_tabs().ok_3x;
 #endif
 
     if (env && env[0] && std::strcmp(env, "auto") != 0) {
@@ -3028,59 +3121,122 @@ void run_pools_iq(thread_pool * const * pools, int nh, int64_t n_jobs,
 
 }  // namespace
 
+#if defined(NC_IQ_HAS_AVX512) && defined(__linux__)
+#include "nc_cpu_iq_recovery.inc"
+#endif
+
+// One immutable RAM partition per (layer, projection). The cache belongs
+// to the backend's scratch object, so pointers cannot outlive the model.
+struct CpuIqPrefill {
+    struct Entry { const uint8_t * data; uint32_t type; };
+    std::unordered_map<const uint8_t *, Entry> by_raw;
+    std::vector<std::unique_ptr<uint8_t[]>> storage;
+    std::vector<const uint8_t *> up, dn;
+#if defined(NC_IQ_HAS_AVX512) && defined(__linux__)
+    // Destroy the pool before freeing any weight storage it can reference.
+    IqRecoveryPolicy policy{32};
+    std::unique_ptr<IqRecoveryPool> recovery;
+#endif
+
+    bool map(const uint8_t * const * raw, uint32_t type, int n, std::vector<const uint8_t *> & out) {
+        out.resize(n);
+        for (int i = 0; i < n; ++i) {
+            const auto it = by_raw.find(raw[i]);
+            if (it == by_raw.end() || it->second.type != type) { return false; }
+            out[i] = it->second.data;
+        }
+        return true;
+    }
+};
+
+size_t iq_prepare_prefill(thread_pool & pool, CpuIqMoeScratch & scratch, uint32_t type,
+                          const uint8_t * src, size_t stride, int experts) {
+#if defined(NC_IQ_HAS_AVX512)
+    constexpr size_t blocks = 768 * 4096 / 256;
+    if (get_iq_ops().rows_q8k != avx512bw::dispatch_q8k || !prepared::supported(type) ||
+        !src || stride != blocks * prepared::raw_size(type) || experts <= 0 || experts > 512) { return 0; }
+    if (!scratch.prefill) { scratch.prefill = std::make_shared<CpuIqPrefill>(); }
+    auto & cache = *scratch.prefill;
+    const size_t bytes = blocks * prepared::stride(type);
+    // Adopt the allocation before growing the owner list. All bytes are
+    // initialized by the parallel packing pass, so avoid a serial zero-fill.
+    std::unique_ptr<uint8_t[]> block(new uint8_t[bytes * experts]);
+    auto * dst = cache.storage.emplace_back(std::move(block)).get();
+    pool.parallel_for(experts, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            prepared::pack(type, src + i * stride, dst + i * bytes, (int) blocks);
+        }
+    }, 0);
+    for (int i = 0; i < experts; ++i) { cache.by_raw.emplace(src + i * stride, CpuIqPrefill::Entry{dst + i * bytes, type}); }
+    return bytes * experts;
+#else
+    (void)pool; (void)scratch; (void)type; (void)src; (void)stride; (void)experts;
+    return 0;
+#endif
+}
+
 int iq_cpu_tier_selftest(bool verbose) {
 #if defined(NC_IQ_X86) && defined(NC_IQ_HAS_AVX512)
     const IqCpuFeatures f = detect_iq_cpu();
     if (!f.avx2 || !iq_tabs().ok_3s) { return -1; }
-    RowsFn tiers[2] = {nullptr, nullptr};
-    const char * names[2] = {"AVX-512-BW+VNNI", "AVX-512-VBMI+VNNI"};
-    if (f.avx512_bw) { tiers[0] = avx512bw::dispatch_q8k; }
+    RowsFn tiers[3] = {nullptr, nullptr, nullptr};
+    const char * names[3] = {"AVX-512-BW+VNNI", "AVX-512-VBMI+VNNI", "AVX-512 BW prefill"};
+    if (f.avx512_bw) { tiers[0] = avx512bw::dispatch_q8k; tiers[2] = prepared::dispatch; }
     if (f.avx512_z && iq_tabs().ok_3x) { tiers[1] = avx512z::dispatch_q8k; }
     if (!tiers[0] && !tiers[1]) { return -1; }
     uint32_t s = 12345u;
     auto rnd = [&s] { s = s * 1664525u + 1013904223u; return s >> 8; };
     int bad = 0;
-    for (const int K : {256, 2048, 2560}) {
-        const int nb = K / 256, N = 67;
-        const size_t rb = (size_t) nb * 110u;
-        std::vector<uint8_t> W(rb * N);
-        for (auto & b : W) { b = (uint8_t) rnd(); }
-        for (int r = 0; r < N; ++r) {
-            for (int sb = 0; sb < nb; ++sb) {   // a positive normal fp16 scale per block
-                const uint16_t h = (uint16_t) (((5 + rnd() % 10) << 10) | (rnd() & 0x3FF));
-                W[r * rb + sb * 110] = (uint8_t) h;
-                W[r * rb + sb * 110 + 1] = (uint8_t) (h >> 8);
+    for (const uint32_t type : {T_IQ3_S, T_IQ3_XXS, T_IQ2_S}) {
+        const size_t block = type == T_IQ3_S ? 110 : type == T_IQ3_XXS ? 98 : 82;
+        for (const int K : {256, 768, 2048, 2560, 4096}) {
+            const int nb = K / 256, N = 67;
+            const size_t rb = (size_t) nb * block;
+            std::vector<uint8_t> W(rb * N);
+            for (auto & b : W) { b = (uint8_t) rnd(); }
+            for (int r = 0; r < N; ++r) {
+                for (int sb = 0; sb < nb; ++sb) {   // a positive normal fp16 scale per block
+                    const uint16_t h = (uint16_t) (((5 + rnd() % 10) << 10) | (rnd() & 0x3FF));
+                    W[r * rb + sb * block] = (uint8_t) h;
+                    W[r * rb + sb * block + 1] = (uint8_t) (h >> 8);
+                }
             }
-        }
-        std::vector<IqQ8K> act((size_t) 4 * nb);
-        for (int t = 0; t < 4; ++t) {
-            std::vector<float> x((size_t) K);
-            for (int i = 0; i < K; ++i) { x[i] = ((float) (rnd() % 20001) - 10000.0f) * 1e-4f * (float) (t + 1); }
-            if (nb > 1 && t == 1) { std::fill(x.begin() + 256, x.begin() + 512, 0.0f); }   // a zero block
-            avx2::quant_q8k(x.data(), 0, nb, reinterpret_cast<uint8_t *>(act.data() + (size_t) t * nb));
-        }
-        const uint8_t * ap[4];
-        for (int t = 0; t < 4; ++t) { ap[t] = reinterpret_cast<const uint8_t *>(act.data() + (size_t) t * nb); }
-        const int ranges[4][2] = {{0, N}, {3, N - 2}, {5, 6}, {7, 10}};
-        for (int ti = 0; ti < 2; ++ti) {
-            if (!tiers[ti]) { continue; }
-            for (int c = 1; c <= 4; ++c) {
-                for (int nz = 0; nz <= 1; ++nz) {
-                    for (const auto & rr : ranges) {
-                        std::vector<float> ya((size_t) 4 * N, -1.0f), yb((size_t) 4 * N, -2.0f);
-                        float * pa[4];
-                        float * pb[4];
-                        for (int t = 0; t < 4; ++t) { pa[t] = ya.data() + (size_t) t * N; pb[t] = yb.data() + (size_t) t * N; }
-                        avx2::base::dispatch_q8k<false>(T_IQ3_S, W.data(), rb, K, rr[0], rr[1], ap, c, pa, nz != 0);
-                        tiers[ti](T_IQ3_S, W.data(), rb, K, rr[0], rr[1], ap, c, pb, nz != 0);
-                        for (int t = 0; t < c; ++t) {
-                            for (int i = 0; i < rr[1] - rr[0]; ++i) {
-                                if (std::memcmp(&pa[t][i], &pb[t][i], sizeof(float)) != 0) {
-                                    if (verbose && bad < 8) {
-                                        std::fprintf(stderr, "iq tier selftest: %s K=%d c=%d nz=%d rows [%d,%d) t=%d i=%d: %.9g vs AVX2 %.9g\n",
-                                                     names[ti], K, c, nz, rr[0], rr[1], t, i, pb[t][i], pa[t][i]);
+            std::vector<IqQ8K> act((size_t) 8 * nb);
+            for (int t = 0; t < 8; ++t) {
+                std::vector<float> x((size_t) K);
+                for (int i = 0; i < K; ++i) { x[i] = ((float) (rnd() % 20001) - 10000.0f) * 1e-4f * (float) (t + 1); }
+                if (nb > 1 && t == 1) { std::fill(x.begin() + 256, x.begin() + 512, 0.0f); }   // a zero block
+                avx2::quant_q8k(x.data(), 0, nb, reinterpret_cast<uint8_t *>(act.data() + (size_t) t * nb));
+            }
+            const uint8_t * ap[8];
+            for (int t = 0; t < 8; ++t) { ap[t] = reinterpret_cast<const uint8_t *>(act.data() + (size_t) t * nb); }
+            const int ranges[4][2] = {{0, N}, {3, N - 2}, {5, 6}, {7, 10}};
+            std::vector<uint8_t> packed(prepared::stride(type) * nb * N);
+            prepared::pack(type, W.data(), packed.data(), nb * N);
+            for (int ti = 0; ti < 3; ++ti) {
+                if (!tiers[ti]) { continue; }
+                for (int c = 1; c <= 8; ++c) {
+                    for (int nz = 0; nz <= 1; ++nz) {
+                        for (const auto & rr : ranges) {
+                            std::vector<float> ya((size_t) 8 * N, -1.0f), yb((size_t) 8 * N, -2.0f);
+                            float * pa[8];
+                            float * pb[8];
+                            for (int t = 0; t < 8; ++t) { pa[t] = ya.data() + (size_t) t * N; pb[t] = yb.data() + (size_t) t * N; }
+                            for (int offset = 0; offset < c; offset += 4) {
+                                avx2::base::dispatch_q8k<false>(type, W.data(), rb, K, rr[0], rr[1],
+                                        ap + offset, std::min(4, c - offset), pa + offset, nz != 0);
+                            }
+                            tiers[ti](type, ti == 2 ? packed.data() : W.data(), rb, K,
+                                      rr[0], rr[1], ap, c, pb, nz != 0);
+                            for (int t = 0; t < c; ++t) {
+                                for (int i = 0; i < rr[1] - rr[0]; ++i) {
+                                    if (std::memcmp(&pa[t][i], &pb[t][i], sizeof(float)) != 0) {
+                                        if (verbose && bad < 8) {
+                                            std::fprintf(stderr, "iq tier selftest: %s type=%u K=%d c=%d nz=%d rows [%d,%d) t=%d i=%d: %.9g vs AVX2 %.9g\n",
+                                                         names[ti], type, K, c, nz, rr[0], rr[1], t, i, pb[t][i], pa[t][i]);
+                                        }
+                                        ++bad;
                                     }
-                                    ++bad;
                                 }
                             }
                         }
@@ -3147,6 +3303,30 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     const size_t up_rb = (size_t) row_bytes(up_type, L);
     const size_t dn_rb = (size_t) row_bytes(dn_type, Fx);
 
+#if defined(NC_IQ_HAS_AVX512) && defined(__linux__)
+    if (scratch.prefill && T <= 8 && n_pools == 1 && L == 768 && Fx == 4096 &&
+        n_uniq <= IqRecoveryPool::max_u && n_pairs <= IqRecoveryPool::max_p) {
+        auto & cache = *scratch.prefill;
+        const int nt = std::min<int>(cache.policy.workers(), pools[0]->size());
+        if (nt > 1 && cache.map(up_ptrs[0], up_type, n_uniq, cache.up) &&
+            cache.map(dn_ptrs[0], dn_type, n_uniq, cache.dn)) {
+            bool supported = exp_off[0] == 0;
+            for (int u = 0; u < n_uniq; ++u) {
+                const int count = exp_off[u + 1] - exp_off[u];
+                if (count < 1 || count > 8) { supported = false; }
+            }
+            for (int p = 0; p < n_pairs; ++p) {
+                if (pair_toks[p] < 0 || pair_toks[p] >= T) { supported = false; }
+            }
+            if (supported) {
+                if (!cache.recovery) { cache.recovery = std::make_unique<IqRecoveryPool>(nt); }
+                cache.recovery->run(n_uniq, cache.up.data(), cache.dn.data(), T, exp_off, pair_toks, pair_wts,
+                                    latent, out_routed, up_type, dn_type, up_rb, dn_rb);
+                return;
+            }
+        }
+    }
+#endif
     // Ensure 64-byte alignment of xq buffer (hq is allocated lazily only when the non-fused path runs)
     const size_t x_need = (size_t) T * x_ab + 64u;
     const size_t h_need = (size_t) n_pairs * h_ab + 64u;
@@ -3165,8 +3345,16 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     float *   slot_out = scratch.slot_out.data();
     int32_t * ord      = scratch.exp_ord.data();
 
+    // Flow 2 first issues the up projections for the busiest experts. Even
+    // two-row verification can have both single and shared experts.
+    static const int flow = [] {
+        const char * e = std::getenv("MAYA_NC_CPU_FLOW");
+        if (e && std::strcmp(e, "0") == 0) { return 0; }
+        if (e && std::strcmp(e, "2") == 0) { return 2; }
+        return 1;
+    }();
     for (int u = 0; u < n_uniq; ++u) { ord[u] = u; }
-    if (T >= 4 && n_uniq > 1) {
+    if (T >= (flow == 2 ? 2 : 4) && n_uniq > 1) {
         std::sort(ord, ord + n_uniq, [&](int32_t a, int32_t b) {
             const int ma = exp_off[a + 1] - exp_off[a];
             const int mb = exp_off[b + 1] - exp_off[b];
@@ -3199,20 +3387,33 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
     const int c_step_dn = (dn_type == T_IQ2_XXS || dn_type == T_IQ2_S)
                               ? std::min(32, ops.max_tok_batch_iq2)
                               : ops.max_tok_batch;
-    const RowsFn up_rows = up_q8k ? ops.rows_q8k : ops.rows_q80;
-    const RowsFn dn_rows = dn_q8k ? ops.rows_q8k : ops.rows_q80;
+    RowsFn up_rows = up_q8k ? ops.rows_q8k : ops.rows_q80;
+    RowsFn dn_rows = dn_q8k ? ops.rows_q8k : ops.rows_q80;
+
+#if defined(NC_IQ_HAS_AVX512)
+    // The extra reads only pay off when prompt tokens share experts.
+    const uint8_t * const * packed_up;
+    const uint8_t * const * packed_dn;
+    if (scratch.prefill && nh == 1 && L == 768 && Fx == 4096 && T >= 128 &&
+        scratch.prefill->map(up_ptrs[0], up_type, n_uniq, scratch.prefill->up) &&
+        scratch.prefill->map(dn_ptrs[0], dn_type, n_uniq, scratch.prefill->dn)) {
+        packed_up = scratch.prefill->up.data();
+        packed_dn = scratch.prefill->dn.data();
+        up_ptrs = &packed_up;
+        dn_ptrs = &packed_dn;
+        up_rows = dn_rows = prepared::dispatch;
+    }
+#endif
 
     // When down uses q8_K (256-elem blocks), up bands MUST be 256 rows so each band produces 1 complete IqQ8K block.
     const int RB_q8k = 256;
 
     // MAYA_NC_CPU_FLOW=0: take the two-pass up/down path below instead of the single-barrier flow pipeline.
     // Same bands and kernels either way; only how the lane's threads are scheduled changes.
-    static const bool flow_on = [] {
-        const char * e = std::getenv("MAYA_NC_CPU_FLOW");
-        return !(e && e[0] == '0' && e[1] == '\0');
-    }();
+    const bool flow_on = flow != 0;
     const int max_exp_c = (n_uniq > 0) ? (exp_off[ord[0] + 1] - exp_off[ord[0]]) : 0;
-    constexpr size_t kFusedHStride = 4096u;
+    // A full 4096-element hidden activation contains 16 aligned Q8K blocks.
+    constexpr size_t kFusedHStride = 16u * sizeof(IqQ8K);
     const size_t h_stride = (h_ab + 63u) & ~size_t(63u);
     if (nh == 1 && flow_on && n_uniq >= nt_p * 4 && h_stride <= kFusedHStride &&
         (int64_t) max_exp_c * (int64_t) nt_p <= (int64_t) n_pairs * 2) {
@@ -3381,7 +3582,11 @@ void iq_moe_cpu_batch(thread_pool * const * pools, int n_pools, CpuIqMoeScratch 
         pools[0]->parallel_for(n_workers, [&](int64_t, int64_t) {
             while (dn_done.load(std::memory_order_acquire) < J2) {
                 bool did_dn = false;
-                uint64_t bits = ready_bits.load(std::memory_order_acquire);
+                // In up-first mode keep workers reading the same matrices
+                // until the final up band. The readiness flags still gate
+                // every dependent down projection.
+                const bool defer_down = flow == 2 && up_cursor.load(std::memory_order_relaxed) < J0 - 1;
+                uint64_t bits = defer_down ? 0 : ready_bits.load(std::memory_order_acquire);
                 while (bits != 0u) {
                     const int idx = ctz64_iq(bits);
                     bits &= bits - 1u;

@@ -22,7 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
-#include <istream>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -779,6 +779,7 @@ struct channel {
     std::atomic<bool>    pause_keep{false};
     std::atomic<int>     ending{0};  // 1: QUIT, 2: the end of input
     std::atomic<bool>    reader_done{false};
+    std::atomic<bool>    stop_reader{false};
 
     // several conversations: each request's control, by its rid, and the requests in flight (pushed, no DONE yet)
     std::map<int64_t, halt> halt_of_rid;
@@ -975,7 +976,8 @@ void reader_main(std::shared_ptr<channel> ch, std::istream * in) {
     std::string line;
     int         how   = 2;
     const bool  multi = ch->multi;
-    while (std::getline(*in, line)) {
+    while (!ch->stop_reader.load() && std::getline(*in, line)) {
+        if (ch->stop_reader.load()) { break; }
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
@@ -1657,6 +1659,7 @@ struct serve_session::impl {
         c.points_bytes  = o.snapshot_bytes;
         c.every         = o.snapshot_every;
         c.written_every = o.snapshot_written;
+        c.tail_tokens   = o.snapshot_tail;
         c.turn_id       = o.turn_id;
         c.keep_max      = o.keep_max;
         c.keep_bytes    = o.keep_bytes;
@@ -4119,7 +4122,19 @@ int serve_session::run() {
     if (P.opt.watchdog_s > 0.0) {
         wd = std::thread([&P] { P.watchdog_main(); });
     }
-    std::thread rd(reader_main, P.ch, &P.in);
+    std::thread rd;
+    auto rd_end = [&](bool failed) {
+        if (!rd.joinable()) { return; }
+        if (failed) { P.ch->stop_reader.store(true); }
+        // Only the CLI's process-lifetime stdin can safely outlive this
+        // session. A caller-owned stream may be destroyed immediately
+        // when run returns or throws, even if the reader just saw QUIT.
+        if (failed && &P.in == &std::cin && !P.ch->reader_done.load()) {
+            rd.detach();
+        } else {
+            rd.join();
+        }
+    };
     auto wd_end = [&] {
         if (wd.joinable()) {
             {
@@ -4132,30 +4147,21 @@ int serve_session::run() {
     };
     int rc = 0;
     try {
+        rd = std::thread(reader_main, P.ch, &P.in);
         rc = P.work();
+        wd_end();
+        // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
+        if (P.n_par > 1) {
+            P.slots[0]->cv->save();
+        } else {
+            P.cv.save();
+        }
     } catch (...) {
         wd_end();
-        if (rd.joinable()) {
-            if (P.ch->reader_done.load()) {
-                rd.join();
-            } else {
-                rd.detach();
-            }
-        }
+        rd_end(true);
         throw;
     }
-    wd_end();
-    // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
-    if (P.n_par > 1) {
-        P.slots[0]->cv->save();
-    } else {
-        P.cv.save();
-    }
-    if (P.ch->reader_done.load() || !P.out_broken) {
-        rd.join();
-    } else {
-        rd.detach();  // blocked on the input; the caller ends the process
-    }
+    rd_end(P.out_broken);
     return rc;
 }
 

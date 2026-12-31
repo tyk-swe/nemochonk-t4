@@ -1,5 +1,5 @@
 // Project Maya - nemochonk
-// The AVX-512 IQ3_S CPU tiers must match the AVX2 tier bit for bit; prints the auto-selected tier.
+// The AVX-512 Maya-S CPU tiers must match the AVX2 tier bit for bit; prints the auto-selected tier.
 #include "nc_cpu_iq_moe.h"
 
 #include <cstdio>

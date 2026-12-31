@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -455,7 +456,20 @@ void test_serve_robustness() {
         opt.n_ctx = 64;
         opt.end_ids = {1};
         opt.watchdog_s = 0.0;
-        std::istringstream in("GEN 2 temperature=0 2,3\nQUIT\n");
+        // The session borrows this stream. Signal the reader thread's exit
+        // from its first read, independent of when it processes QUIT.
+        struct Input : std::streambuf {
+            std::promise<void> exited;
+            std::string data = "GEN 2 temperature=0 2,3\nQUIT\n";
+            int_type underflow() override {
+                if (eback()) { return traits_type::eof(); }
+                exited.set_value_at_thread_exit();
+                setg(data.data(), data.data(), data.data() + data.size());
+                return traits_type::to_int_type(*gptr());
+            }
+        } buffer;
+        auto exited = buffer.exited.get_future();
+        std::istream in(&buffer);
         std::ostringstream out, log;
         bool caught = false;
         try {
@@ -465,6 +479,7 @@ void test_serve_robustness() {
             caught = std::string(e.what()).find("simulated counters failure") != std::string::npos;
         }
         check(caught, "serve_run_unwind_no_terminate");
+        check(exited.wait_for(std::chrono::seconds(0)) == std::future_status::ready, "serve_reader_exits_before_unwind");
     }
 
     // 4. Budgeted mixed scheduling (--parallel 3): decode-first + 4-token round budget with a

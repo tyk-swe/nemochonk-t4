@@ -307,6 +307,88 @@ bool test_cpu_iq_pair(nc::thread_pool & p0, nc::thread_pool & p1,
     return ok;
 }
 
+// Exercise the registered-pointer lookup, including an incomplete set of
+// projections (must fall back) and a final short group of tokens.
+bool test_prepared_prefill(nc::thread_pool & pool) {
+    if (std::strcmp(nc::iq_cpu_tier_name(), "AVX-512-BW+VNNI") != 0) { return true; }
+    constexpr int L = 768, F = 4096, T = 129;
+    Rng rng(0x3534u);
+    auto a = make_random_weights(nc::T_IQ3_S, F, L, rng.next_u64());
+    auto b = make_random_weights(nc::T_IQ2_S, L, F, rng.next_u64());
+    const uint8_t * up = a.data();
+    const uint8_t * dn = b.data();
+    const uint8_t * const * au[] = {&up};
+    const uint8_t * const * ad[] = {&dn};
+    nc::CpuIqMoeScratch scratch;
+    nc::thread_pool * pools[] = {&pool};
+    int32_t offsets[] = {0, T};
+    std::vector<int32_t> tokens(T);
+    std::vector<float> x(L * T), weights(T), ref(L * T), out(L * T);
+    for (float & v : x) { v = rng.next_f32(-0.8f, 0.8f); }
+    for (int i = 0; i < T; ++i) { tokens[i] = i; weights[i] = rng.next_f32(0.1f, 0.6f); }
+    auto run = [&](std::vector<float> & result) {
+        nc::iq_moe_cpu_batch(pools, 1, scratch, nc::T_IQ3_S, nc::T_IQ2_S, 1, au, ad, offsets,
+                             tokens.data(), weights.data(), x.data(), result.data(), T, L, F);
+    };
+    run(ref);
+    if (!nc::iq_prepare_prefill(pool, scratch, nc::T_IQ3_S, up, a.size(), 1)) { return false; }
+    run(out);
+    if (ref != out) { return false; }
+    if (!nc::iq_prepare_prefill(pool, scratch, nc::T_IQ2_S, dn, b.size(), 1)) { return false; }
+    run(out);
+    return std::memcmp(out.data(), ref.data(), out.size() * sizeof(float)) == 0;
+}
+
+// With MAYA_NC_CPU_RECOVERY=4 the second call uses the bounded recovery
+// pool. Exercise reuse of its frames across changes in batch and routing.
+bool test_prepared_decode(nc::thread_pool & pool) {
+    if (std::strcmp(nc::iq_cpu_tier_name(), "AVX-512-BW+VNNI") != 0) { return true; }
+    constexpr int L = 768, F = 4096, U = 6;
+    Rng rng(0x7ab2u);
+    const auto a = make_random_weights(nc::T_IQ3_XXS, U * F, L, rng.next_u64());
+    const auto b = make_random_weights(nc::T_IQ2_S, U * L, F, rng.next_u64());
+    const uint8_t * up[U], * dn[U];
+    for (int e = 0; e < U; ++e) {
+        up[e] = a.data() + e * (a.size() / U);
+        dn[e] = b.data() + e * (b.size() / U);
+    }
+    const uint8_t * const * au[] = {up};
+    const uint8_t * const * ad[] = {dn};
+    nc::thread_pool * pools[] = {&pool};
+    nc::CpuIqMoeScratch plain, packed;
+    if (!nc::iq_prepare_prefill(pool, packed, nc::T_IQ3_XXS, a.data(), a.size() / U, U) ||
+        !nc::iq_prepare_prefill(pool, packed, nc::T_IQ2_S, b.data(), b.size() / U, U)) { return false; }
+    for (int T : {1, 8, 2, 4, 7, 5, 3, 6, 2, 1}) {
+        int32_t offsets[U + 1] = {};
+        std::vector<int32_t> tokens;
+        std::vector<float> weights;
+        for (int e = 0; e < U; ++e) {
+            for (int t = 0; t < T; ++t) {
+                if (e == 0 || t == e % T || (t + e) % 3 == 0) {
+                    tokens.push_back(t);
+                    weights.push_back(rng.next_f32(0.05f, 0.8f));
+                }
+            }
+            offsets[e + 1] = (int32_t) tokens.size();
+        }
+        std::vector<float> x(L * T), ref(L * T), got(L * T);
+        for (float & v : x) { v = rng.next_f32(-0.7f, 0.7f); }
+        auto run = [&](nc::CpuIqMoeScratch & scratch, float * result) {
+            nc::iq_moe_cpu_batch(pools, 1, scratch, nc::T_IQ3_XXS, nc::T_IQ2_S, U, au, ad, offsets,
+                                 tokens.data(), weights.data(), x.data(), result, T, L, F);
+        };
+        run(plain, ref.data());
+        for (int i = 0; i < 3; ++i) {
+            run(packed, got.data());
+            if (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL prepared CPU decode T=%d repeat=%d\n", T, i);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool run_cpu_tests() {
     std::printf("CPU IQ MoE tier: %s\n", nc::iq_cpu_tier_name());
     nc::thread_pool p0(4);
@@ -425,6 +507,8 @@ bool run_cpu_tests() {
             }
         }
     }
+    all_ok &= test_prepared_prefill(p0);
+    all_ok &= test_prepared_decode(p0);
     std::printf("CPU IQ MoE tests: %s\n", all_ok ? "PASS" : "FAIL");
     return all_ok;
 }
@@ -497,6 +581,94 @@ struct DevBuf {
     DevBuf(const DevBuf &) = delete;
     DevBuf & operator=(const DevBuf &) = delete;
 };
+
+// Exact grouped-kernel comparison on the Maya-S dimensions. T_hint=128
+// forces the general grouped implementation with the same inputs.
+bool benchmark_decode_iq(int device) {
+    nc::iq_gpu_set_device(device);
+    constexpr int L = 768, F = 4096, K = 10, experts = 32;
+    bool ok = true;
+    for (uint32_t type : {nc::T_IQ2_S, nc::T_IQ3_XXS, nc::T_IQ3_S}) {
+        Rng rng(0xd038ull ^ type);
+        const auto W = make_random_weights(type, experts * F, L, rng.next_u64());
+        const size_t stride = W.size() / experts;
+        DevBuf w(W.size()), table(experts * sizeof(uint8_t *));
+        nc::iq_gpu_h2d(w.ptr, W.data(), W.size());
+        const uint8_t * pointers[experts];
+        for (int e = 0; e < experts; ++e) { pointers[e] = (const uint8_t *) w.ptr + e * stride; }
+        nc::iq_gpu_h2d(table.ptr, pointers, sizeof(pointers));
+        for (int T : {1, 2, 3, 4, 6, 8, 9, 16, 31}) {
+            const int n = T * K;
+            std::vector<int32_t> unique, offsets(1, 0), pairs;
+            for (int e = 0; e < experts; ++e) {
+                for (int t = 0; t < T; ++t) {
+                    for (int i = 0; i < 6; ++i) {
+                        if ((i + t * 4) % experts == e) { pairs.push_back(t * K + i); }
+                    }
+                }
+                if (offsets.back() < (int)pairs.size()) {
+                    unique.push_back(e);
+                    offsets.push_back((int)pairs.size());
+                }
+            }
+            const int nu = (int)unique.size();
+            DevBuf u(nu * 4), off((nu + 1) * 4), sp(n * 4), count(4), wt(n * 4);
+            nc::iq_gpu_h2d(u.ptr, unique.data(), nu * 4);
+            nc::iq_gpu_h2d(off.ptr, offsets.data(), (nu + 1) * 4);
+            nc::iq_gpu_h2d(sp.ptr, pairs.data(), pairs.size() * 4);
+            nc::iq_gpu_h2d(count.ptr, &nu, 4);
+            std::vector<float> weights(n);
+            for (auto & v : weights) { v = rng.next_f32(0.01f, 0.9f); }
+            nc::iq_gpu_h2d(wt.ptr, weights.data(), n * 4);
+            const int cap = std::min(n, experts);
+            for (bool down : {false, true}) {
+                const int inner = down ? F : L, outer = down ? L : F;
+                std::vector<int8_t> x(n * inner);
+                std::vector<float> dx(x.size()/32), ref(n * outer, -9.f), got(ref);
+                for (auto & v : x) { v = (int8_t)(rng.next_u64() % 255 - 127); }
+                for (auto & v : dx) { v = rng.next_f32(0.001f, 0.03f); }
+                DevBuf q(x.size()), scales(dx.size() * 4), y(ref.size() * 4);
+                nc::iq_gpu_h2d(q.ptr, x.data(), x.size());
+                nc::iq_gpu_h2d(scales.ptr, dx.data(), dx.size() * 4);
+                auto launch = [&](int hint, bool local) {
+                    auto tbl = local ? nullptr : static_cast<const uint8_t * const *>(table.ptr);
+                    if (down) {
+                        nc::iq_gpu_launch_moe_down_grouped_dp4a(type, (const uint8_t *) w.ptr, tbl,
+                            stride, F, L, cap, (int *)u.ptr, (int *)off.ptr, (int *)sp.ptr, (int *)count.ptr,
+                            (float *)wt.ptr, q.ptr, (float *)scales.ptr, (float *)y.ptr, local, nullptr, hint);
+                    } else {
+                        nc::iq_gpu_launch_moe_up_grouped_dp4a(type, (const uint8_t *) w.ptr, tbl,
+                            stride, L, F, K, cap, (int *)u.ptr, (int *)off.ptr, (int *)sp.ptr, (int *)count.ptr,
+                            q.ptr, (float *)scales.ptr, (float *)y.ptr, local, nullptr, hint);
+                    }
+                };
+                for (bool local : {true, false}) {
+                    for (auto * v : {&ref, &got}) {
+                        std::fill(v->begin(),v->end(), -9.f);
+                        nc::iq_gpu_h2d(y.ptr, v->data(), v->size() * 4);
+                        launch(v == &ref ? 128 : T, local);
+                        nc::iq_gpu_sync();
+                        nc::iq_gpu_d2h(v->data(), y.ptr, v->size() * 4);
+                    }
+                    if (std::memcmp(ref.data(), got.data(), ref.size() * 4) != 0) {
+                        std::fprintf(stderr, "Mismatch %s T=%d down=%d local=%d\n", nc::type_name(type), T, down, local);
+                        ok = false;
+                    }
+                }
+                double best = 1e9;
+                for (int j = 0; j < 3; ++j) {
+                    const auto begin = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 32; ++i) { launch(T, false); }
+                    nc::iq_gpu_sync();
+                    const auto elapsed = std::chrono::steady_clock::now() - begin;
+                    best = std::min(best, std::chrono::duration<double, std::micro>(elapsed).count() / 32.0);
+                }
+                std::printf("%s %d %s %.2f us\n", nc::type_name(type), T, down ? "down" : "up", best);
+            }
+        }
+    }
+    return ok;
+}
 
 bool test_gpu_type(uint32_t type, bool has_hip_wmma, bool has_cuda_wmma) {
     const int n_exp = 6;
@@ -1137,6 +1309,10 @@ int main(int argc, char ** argv) {
             dev = std::atoi(argv[++i]);
         } else if (a == "--threads" && i + 1 < argc) {
             threads = std::atoi(argv[++i]);
+#if NC_TEST_HAS_GPU
+        } else if (a == "--bench-decode") {
+            return benchmark_decode_iq(dev) ? 0 : 1;
+#endif
         } else if (a == "--cpu-only") {
             cpu_only = true;
         } else if (a == "--bench-cpu") {

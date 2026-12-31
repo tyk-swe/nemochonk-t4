@@ -54,6 +54,7 @@ struct convo_options {
     // with [INST] the end of the system prompt, its tools and settings) when it is at least share_least inputs in
     bool     share         = false;
     int64_t  share_least   = 1024;
+    int64_t  tail_tokens   = 0;          // optional text restore offsets at 1x and 4x, plus revised suffixes
 };
 
 // a restore point another conversation holds that a prompt can start from (convo::share_find)

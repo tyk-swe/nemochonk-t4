@@ -125,6 +125,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <mutex>
 #include <set>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1460,6 +1461,36 @@ __global__ __launch_bounds__(256, 2) void gemm_q8_0_wmma_128x128_k32_db_kernel(
 #endif
 }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// On Turing, dequantize each strip once for the entire prompt batch. Use
+// exactly the half2 conversion of the WMMA path below. The source has two
+// int4 vectors per Q8 scale, each thread writes 16 consecutive halfs.
+__global__ void q8_t4_unpack_kernel(const int4 * __restrict__ q, const __half * __restrict__ scales,
+                                     __half * __restrict__ out, int n16) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n16) { return; }
+    const int4    v = __ldg(q + i);
+    const __half2 d = __half2half2(__ldg(scales + (i >> 1)));
+    alignas(16) __half2 vals[8];
+    nc_i8x4_to_h2_fast((uint32_t) v.x, d, vals[0], vals[1]);
+    nc_i8x4_to_h2_fast((uint32_t) v.y, d, vals[2], vals[3]);
+    nc_i8x4_to_h2_fast((uint32_t) v.z, d, vals[4], vals[5]);
+    nc_i8x4_to_h2_fast((uint32_t) v.w, d, vals[6], vals[7]);
+    reinterpret_cast<uint4 *>(out)[2 * i]     = *reinterpret_cast<const uint4 *>(vals);
+    reinterpret_cast<uint4 *>(out)[2 * i + 1] = *reinterpret_cast<const uint4 *>(vals + 4);
+}
+
+__global__ void q8_t4_relu2_kernel(const float * __restrict__ src, const float * __restrict__ scales,
+                                   __half * __restrict__ dst, int width) {
+    const int r = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= width) { return; }
+    const size_t i = (size_t) blockIdx.y * width + r;
+    const float  v = src[i] * scales[blockIdx.y];
+    const float  z = fmaxf(16.0f * tanhf(v / 16.0f), 0.0f);
+    dst[i] = __float2half_rn(z * z);
+}
+#endif
+
 // High-throughput 128x128x64 CUDA Q8_0->FP16 WMMA GEMM (Volta sm_70+, 36.8 KiB SMEM -> 2 CTAs/SM):
 // 4 threads/row = 64B coalesced Wq loads + half the Wd sector traffic, 8 threads/row = 128B coalesced X loads,
 // fa[2] register double-buffering across 4 K=16 WMMA steps, L2-swizzled grid, coalesced mem_col_major epilogue.
@@ -2514,12 +2545,14 @@ __device__ __forceinline__ void nc_quant_x_q8_lds_cuda(const float * __restrict_
     __syncthreads();
 }
 
-template <bool ONLINE_SUMEXP>
+template <bool ONLINE_SUMEXP, bool MAPPED = false, bool WRITE_LOGITS = false>
 __global__ __launch_bounds__(256)
 void gemv_q8_0_output_fused_cuda_kernel(const int4 * __restrict__ Wq, const __half * __restrict__ Wd,
                                         const float * __restrict__ x, int n_out, int n_in,
                                         float * __restrict__ part_max, int32_t * __restrict__ part_id,
-                                        nc_sumexp_t * __restrict__ part_sum) {
+                                        nc_sumexp_t * __restrict__ part_sum,
+                                        const int32_t * __restrict__ ids = nullptr,
+                                        float * __restrict__ logits = nullptr) {
     __shared__ int4    sm_xq4[256];
     __shared__ float   sm_xd[128];
     __shared__ float   s_val[16];
@@ -2550,8 +2583,9 @@ void gemv_q8_0_output_fused_cuda_kernel(const int4 * __restrict__ Wq, const __ha
         }
     };
     for (int row = (int) blockIdx.x * 8 + warp; row < n_out; row += stride) {
-        const int4 *   rq = Wq + (size_t) row * (size_t) (nb * 2);
-        const __half * rd = Wd + (size_t) row * (size_t) nb;
+        const int token = MAPPED ? ids[row] : row;
+        const int4 *   rq = Wq + (size_t) token * (size_t) (nb * 2);
+        const __half * rd = Wd + (size_t) token * (size_t) nb;
         float acc = 0.0f;
         int b = 0;
         for (; b + 31 < nb; b += 32) {
@@ -2579,8 +2613,12 @@ void gemv_q8_0_output_fused_cuda_kernel(const int4 * __restrict__ Wq, const __ha
             }
         }
         const float y0 = nc_warp_sum(acc);
-        if (lane == 0) { upd(y0, row); }
+        if (lane == 0) {
+            if constexpr (WRITE_LOGITS) { logits[row] = y0; }
+            else { upd(y0, token); }
+        }
     }
+    if constexpr (WRITE_LOGITS) { return; }
     if (lane == 0) {
         s_val[warp] = bv;
         s_id[warp]  = bi;
@@ -12390,6 +12428,25 @@ __global__ void moe_down_slot_mxfp4_grouped_wmma_kernel(const uint8_t * __restri
 static constexpr int kMqaSplits = 16;
 static constexpr int kTopkMaxP  = 128;
 
+__device__ __forceinline__ void nc_idx_decode_four_q8(uint32_t qword, float d, float & k0, float & k1, float & k2, float & k3) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // Exact IEEE-754 FP16 PRMT unpack for int8 in [-128, 127] (exact integer -> FP16 -> FP32, then exact FP32 * d).
+    const uint32_t wx  = qword ^ 0x80808080u;
+    const uint32_t p0  = __byte_perm(wx, 0x00006464u, 0x5140u);
+    const uint32_t p1  = __byte_perm(wx, 0x00006464u, 0x5342u);
+    const uint32_t c32 = 0x64806480u; // {1152.0h, 1152.0h}
+    const __half2  c   = *reinterpret_cast<const __half2 *>(&c32);
+    const float2   f0  = __half22float2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), c));
+    const float2   f1  = __half22float2(__hsub2(*reinterpret_cast<const __half2 *>(&p1), c));
+    k0 = d * f0.x; k1 = d * f0.y; k2 = d * f1.x; k3 = d * f1.y;
+#else
+    k0 = d * (float) (int8_t) (qword & 0xffu);
+    k1 = d * (float) (int8_t) ((qword >> 8) & 0xffu);
+    k2 = d * (float) (int8_t) ((qword >> 16) & 0xffu);
+    k3 = d * (float) (int8_t) (qword >> 24);
+#endif
+}
+
 __device__ __forceinline__ void nc_load_idx_k_128_lane4(
         const uint8_t * __restrict__ idx_k_cache, int n, int m, int lane,
         float & k0, float & k1, float & k2, float & k3) {
@@ -12421,24 +12478,13 @@ __device__ __forceinline__ void nc_load_idx_k_128_lane4(
         const uint32_t qword   = (b == 0) ? __byte_perm(w0, wp1, 0x5432u)
                                : ((b == 1) ? wp1
                                : ((b == 2) ? __byte_perm(wp1, wp2, 0x5432u) : wp2));
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-        // Exact IEEE-754 FP16 PRMT unpack for int8 in [-128, 127] (exact integer -> FP16 -> FP32, then exact FP32 * d).
-        const uint32_t wx  = qword ^ 0x80808080u;
-        const uint32_t p0  = __byte_perm(wx, 0x00006464u, 0x5140u);
-        const uint32_t p1  = __byte_perm(wx, 0x00006464u, 0x5342u);
-        const uint32_t c32 = 0x64806480u; // {1152.0h, 1152.0h}
-        const __half2  c   = *reinterpret_cast<const __half2 *>(&c32);
-        const float2   f0  = __half22float2(__hsub2(*reinterpret_cast<const __half2 *>(&p0), c));
-        const float2   f1  = __half22float2(__hsub2(*reinterpret_cast<const __half2 *>(&p1), c));
-        k0 = d * f0.x; k1 = d * f0.y; k2 = d * f1.x; k3 = d * f1.y;
-#else
-        k0 = d * (float) (int8_t) (qword & 0xffu);
-        k1 = d * (float) (int8_t) ((qword >> 8) & 0xffu);
-        k2 = d * (float) (int8_t) ((qword >> 16) & 0xffu);
-        k3 = d * (float) (int8_t) (qword >> 24);
-#endif
+        nc_idx_decode_four_q8(qword, d, k0, k1, k2, k3);
     }
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#include "nc_idx_verify.cuh"
+#endif
 
 // Fast decode DSA indexer scorer for T == 1, Ih == 4, Id == 128 (F32/F16/Q8_0) with optional fused Pass-0 histogram.
 // Preloads all 4 query heads (4 x float4) and 4 head weights into registers once; 1 coalesced warp load per key.
@@ -13531,15 +13577,27 @@ static constexpr int kFuseSlice = 16384;   // rows per round (512 threads x 32 m
 // index stripe: a slice is one page of the GPU's own (a round = one local page, pages in ascending global
 // order); r0 counts the GPU's local rows and koff = the page's global first row - r0 turns a local row into the
 // global row that the key address and the causal bound use. koff = 0: one owner, as before.
+template <bool Packed>
 __global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                           const uint8_t * __restrict__ idx_k_cache, int r0, int T, int n_vis_base,
                                           int tpc, const uint32_t * __restrict__ st, uint16_t * __restrict__ mask16,
-                                          float * __restrict__ dense, int n_sel, int koff = 0) {
+                                          float * __restrict__ dense, int n_sel, int koff, bool q8) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // no WMMA; never launched (has_wmma is false)
     __trap();
 #else
     using namespace nvcuda;
-    alignas(16) __shared__ __half s_kq[128 * kFuseKS];   // the 128 keys first, then 128 query rows per token group
+    // Turing only. Other WMMA targets retain the portable shared-memory store.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    constexpr bool tiled = Packed;
+#else
+    constexpr bool tiled = false;
+#endif
+    constexpr int stride = tiled ? 16 : kFuseKS;
+    // Contiguous 16x16 tiles fit in exactly 32 KiB, enough for two CTAs per SM on T4.
+    auto offset = [](int row, int col8) {
+        return (row >> 4) * 2048 + (col8 >> 1) * 256 + (row & 15) * 16 + (col8 & 1) * 8;
+    };
+    alignas(16) __shared__ __half s_kq[128 * (tiled ? 128 : kFuseKS)];   // the 128 keys first, then 128 query rows per token group
     __shared__ float    s_c[8 * 256];
     __shared__ float    s_w[32 * 4];
     __shared__ uint32_t s_tau[32];
@@ -13567,15 +13625,21 @@ __global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, cons
         const int gn = n0 + koff + kr;                   // global row
         uint4 kv = make_uint4(0u, 0u, 0u, 0u);
         if (gn < n_mx) {
-            kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) c * 16u));
+            if (q8) {
+                // Same dequantization and WMMA fragment order as the regular
+                // Q8 scorer. A key has four 34-byte blocks of 32 values.
+                kv = nc_load_kv_q8_8(idx_k_cache + (size_t) gn * 136u + (c >> 2) * 34u, (c & 3) * 8);
+            } else {
+                kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) c * 16u));
+            }
         }
-        *reinterpret_cast<uint4 *>(s_kq + kr * kFuseKS + c * 8) = kv;
+        *reinterpret_cast<uint4 *>(s_kq + (tiled ? offset(kr, c) : kr * kFuseKS + c * 8)) = kv;
     }
     __syncthreads();
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        wmma::load_matrix_sync(fa[k], s_kq + warp * 16 * kFuseKS + k * 16, kFuseKS);
+        wmma::load_matrix_sync(fa[k], s_kq + (tiled ? (warp * 8 + k) * 256 : warp * 16 * kFuseKS + k * 16), stride);
     }
     __syncthreads();
 
@@ -13585,7 +13649,11 @@ __global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, cons
         for (int i = tid; i < 128 * 16; i += 256) {
             const int qr = i >> 4;
             const int c  = i & 15;
-            uint4 * dst4 = reinterpret_cast<uint4 *>(s_kq + qr * kFuseKS + c * 8);
+            // A Turing accumulator holds columns [0,1,8,9] in one lane. Pair the
+            // two halves of each token here so all four heads land together.
+            const int perm = (qr & ~15) | ((qr & 12) >> 1) | ((qr & 2) << 2) | (qr & 1);
+            const int dst = tiled ? offset(perm, c) : qr * kFuseKS + c * 8;
+            uint4 * dst4 = reinterpret_cast<uint4 *>(s_kq + dst);
             if (qr < q_rows) {
                 const float * qp = idx_q + (size_t) (tg * 4 + qr) * 128u + (size_t) (c * 8);
                 const float4 f0 = __ldg(reinterpret_cast<const float4 *>(qp));
@@ -13600,12 +13668,12 @@ __global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, cons
                 *dst4 = make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        if (tid < 128) {
+        if (!tiled && tid < 128) {
             const int dt = tid >> 2;
             const int h  = tid & 3;
             s_w[tid] = (dt < m_t) ? idx_w[(size_t) (tg + dt) * 4u + (size_t) h] : 0.0f;
         }
-        if (tid < 32) {
+        if (!tiled && tid < 32) {
             uint32_t c = 0u, ta = 0u;
             if (tid < m_t) {
                 c  = st[(size_t) (tg + tid) * 4u];
@@ -13624,8 +13692,53 @@ __global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, cons
             wmma::fill_fragment(fc, 0.0f);
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                wmma::load_matrix_sync(fb, s_kq + (sub * 16) * kFuseKS + k * 16, kFuseKS);
+                wmma::load_matrix_sync(fb, s_kq + (tiled ? (sub * 8 + k) * 256 : (sub * 16) * kFuseKS + k * 16), stride);
                 wmma::mma_sync(fc, fa[k], fb, fc);
+            }
+            if constexpr (tiled) {
+                bool p0 = false, p1 = false;
+                const int col = lane & 3;
+                const int dt = sub * 4 + col;
+                const int tok = tg + dt;
+                const int qrow = min(tok, T - 1);
+                const float4 w4 = __ldg(reinterpret_cast<const float4 *>(idx_w) + qrow);
+                const uint2 limits = __ldg(reinterpret_cast<const uint2 *>(st) + qrow * 2);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const float * a = fc.x + j * 2;
+                    float d0 = a[0], d1 = a[1], d2 = a[4], d3 = a[5];
+                    float sc = 0.f;
+                    if (d0 > 0.f)
+                        sc += w4.x * d0;
+                    if (d1 > 0.f)
+                        sc += w4.y * d1;
+                    if (d2 > 0.f)
+                        sc += w4.z * d2;
+                    if (d3 > 0.f)
+                        sc += w4.w * d3;
+                    const int kr = (lane >> 2) + j * 8;
+                    const int gn = n0 + warp * 16 + kr;
+                    bool pass = dt < m_t && gn + koff < n_vis_base + tok &&
+                                (limits.x < (uint32_t)n_sel || nc_float_to_ord(sc) > limits.y);
+                    if (pass)
+                        dense[(size_t)tok * kFuseSlice + gn - r0] = sc;
+                    if (j == 0)
+                        p0 = pass;
+                    else
+                        p1 = pass;
+                }
+                const uint32_t b0 = __ballot_sync(0xffffffffu, p0);
+                const uint32_t b1 = __ballot_sync(0xffffffffu, p1);
+                if (lane < 4 && dt < m_t) {
+                    auto compact = [&](uint32_t val) {
+                        val = (val >> lane) & 0x11111111;
+                        val = (val | (val >> 3)) & 0x03030303;
+                        val = (val | (val >> 6)) & 0x000f000f;
+                        return (val | (val >> 12)) & 0xff;
+                    };
+                    mask16[(size_t)tok * 1024 + k16] = (uint16_t)(compact(b0) | (compact(b1) << 8));
+                }
+                continue;
             }
             wmma::store_matrix_sync(warp_C, fc, 16, wmma::mem_row_major);
             __syncwarp();
@@ -13656,7 +13769,7 @@ __global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, cons
             const uint32_t b1 = __ballot_sync(0xffffffffu, p1);   // the same for keys 8..15
             if (lane < 4 && sub * 4 + lane < m_t) {
                 uint32_t mk = 0u;
-                #pragma unroll
+#pragma unroll
                 for (int kr = 0; kr < 8; ++kr) {
                     mk |= ((b0 >> (kr * 4 + lane)) & 1u) << kr;
                     mk |= ((b1 >> (kr * 4 + lane)) & 1u) << (kr + 8);
@@ -13694,28 +13807,155 @@ __device__ __forceinline__ uint32_t nc_fuse_scan512(uint32_t v, uint32_t * s_ws,
     return base + inc - v;
 }
 
+// Compute the nth largest score and how many rows tie at the cutoff. Each caller
+// supplies its own iteration order for the unordered histogram, then compacts in row order.
+template <typename AddScores>
+__device__ __forceinline__ void nc_fuse_threshold(int n_sel, uint32_t * s_ws, AddScores add_scores, uint32_t & pivot,
+                                                  uint32_t & need) {
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_rem = (uint32_t)n_sel;
+    }
+    __syncthreads();
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const int n_bins = (pass == 2) ? 1024 : 2048;
+        const uint32_t bin_mask = (pass == 2) ? 1023u : 2047u;
+        const uint32_t pfx_mask = (pass == 0) ? 0u : ((pass == 1) ? 0xffe00000u : 0xfffffc00u);
+        const uint32_t pfx = s_prefix;
+        const uint32_t rem = s_rem;
+        for (int b = tid; b < n_bins; b += 512) {
+            hist[b] = 0u;
+        }
+        __syncthreads();
+        add_scores(hist, shift, bin_mask, pfx_mask, pfx);
+        __syncthreads();
+        const int base_d = tid * 4; // this thread's four bins, from the top bin down
+        uint32_t v[4] = {0u, 0u, 0u, 0u};
+        if (base_d < n_bins) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                v[k] = hist[n_bins - 1 - (base_d + k)];
+            }
+        }
+        uint32_t tot = 0u;
+        uint32_t cur = nc_fuse_scan512(v[0] + v[1] + v[2] + v[3], s_ws, tot);
+        if (base_d < n_bins) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t nxt = cur + v[k];
+                if (cur < rem && nxt >= rem) {
+                    s_prefix = pfx | ((uint32_t)(n_bins - 1 - (base_d + k)) << shift);
+                    s_rem = rem - cur;
+                }
+                cur = nxt;
+            }
+        }
+        __syncthreads();
+    }
+    pivot = s_prefix;
+    need = s_rem;
+}
+
+// The first local slice has no cutoff. Every visible score was written.
+// Read it in coalesced stripes, keeping 32 sortable keys per thread through
+// all three radix passes. The caller ensures n_vis_base > n_sel.
+__global__ void indexer_fuse_first_kernel(const float * __restrict__ dense, int n_vis_base, int n_sel,
+                                          int32_t * __restrict__ row_out, float * __restrict__ sc_out,
+                                          uint32_t * __restrict__ st, int32_t * __restrict__ sel) {
+    __shared__ uint32_t s_ws[16];
+    const size_t t = (size_t)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int begin = warp * 1024 + lane;
+    const int n_valid = min(n_vis_base + (int)t, kFuseSlice);
+    const bool fin = sel != nullptr;
+    const float * dn = dense + t * (size_t)kFuseSlice;
+    uint32_t ord[32];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        int pos = begin + j * 32;
+        ord[j] = pos < n_valid ? nc_float_to_ord(dn[pos]) : 0u;
+    }
+    uint32_t pivot = 0u, need = 0xffffffffu;
+
+    auto add_scores = [&](uint32_t * hist, int shift, uint32_t bin_mask, uint32_t pfx_mask, uint32_t pfx) {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            if (begin + j * 32 < n_valid && (ord[j] & pfx_mask) == pfx) {
+                atomicAdd(&hist[(ord[j] >> shift) & bin_mask], 1u);
+            }
+        }
+    };
+    nc_fuse_threshold(n_sel, s_ws, add_scores, pivot, need);
+    // The lane-zero scan is the prefix before this warp's 1,024 consecutive rows.
+    // Ballots add the prefix for each individual row within the stripe. Count
+    // strictly greater scores in the low half and ties in the high half.
+    uint32_t ge = 0;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        ge += ord[j] > pivot ? 1u : ((begin + j * 32 < n_valid && ord[j] == pivot) ? (1u << 16) : 0u);
+    }
+    uint32_t total;
+    uint32_t pre = nc_fuse_scan512(ge, s_ws, total);
+    pre = __shfl_sync(0xffffffffu, pre, 0);
+    uint32_t gb = pre & 65535u;
+    uint32_t eb = pre >> 16;
+    uint32_t g_all = total & 65535u;
+    int32_t * ro = fin ? (sel + t * (size_t)n_sel) : (row_out + t * (size_t)n_sel);
+    float * so = sc_out + t * (size_t)n_sel;
+    const uint32_t lower = (1u << lane) - 1u;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const int row = begin + j * 32;
+        const bool gt = ord[j] > pivot;
+        const bool eq = row < n_valid && ord[j] == pivot;
+        const uint32_t gmask = __ballot_sync(0xffffffffu, gt);
+        const uint32_t emask = __ballot_sync(0xffffffffu, eq);
+        const uint32_t ge_pos = gb + __popc(gmask & lower);
+        const uint32_t eq_pos = eb + __popc(emask & lower);
+        if (gt || (eq && eq_pos < need)) {
+            const uint32_t pos = fin ? (gt ? ge_pos : g_all + eq_pos) : ge_pos + min(eq_pos, need);
+            ro[pos] = row;
+            if (!fin)
+                so[pos] = dn[row];
+        }
+        gb += __popc(gmask);
+        eb += __popc(emask);
+    }
+    if (tid == 0) {
+        st[t * 4] = (uint32_t)n_sel;
+        st[t * 4 + 1] = pivot;
+    }
+}
+
 // One block of 512 threads per query token: the first n_sel under (ord descending, row ascending) of
 // [kept list (row_in / sc_in, st count, sorted by row)] + [this round's rows (mask bits, dense scores; all above
 // the list's rows)]. Thread i owns list entries 4 i .. 4 i + 3 and slice rows 32 i .. 32 i + 31, so thread order is
 // row order. sel == nullptr: writes the kept rows sorted by row to row_out / sc_out and the new count and tau.
 // sel != nullptr (last round): writes the selection, [ord > pivot by row][ord == pivot by row]. Needs n_sel <= 2048.
+template <bool Full>
 __global__ void indexer_fuse_merge_kernel(const uint32_t * __restrict__ mask, const float * __restrict__ dense,
                                           const int32_t * __restrict__ row_in, const float * __restrict__ sc_in,
                                           int32_t * __restrict__ row_out, float * __restrict__ sc_out,
                                           uint32_t * __restrict__ st, int r0, int n_sel, int32_t * __restrict__ sel) {
-    __shared__ uint32_t hist[2048];
     __shared__ uint32_t s_ws[16];
-    __shared__ uint32_t s_prefix;
-    __shared__ uint32_t s_rem;
     const size_t   t       = (size_t) blockIdx.x;
     const int      tid     = (int) threadIdx.x;
-    const uint32_t cnt_old = st[t * 4u];
+    const uint32_t cnt_old = Full ? 2048u : st[t * 4u];
     const uint32_t m       = mask[t * 512u + (size_t) tid];
     const float *   dn = dense + t * (size_t) kFuseSlice + (size_t) tid * 32u;
     const int32_t * ri = row_in + t * (size_t) n_sel;
     const float *   si = sc_in + t * (size_t) n_sel;
     const bool      fin = (sel != nullptr);
 
+    // Full is only used after the initial slice on an unstriped, top-2048 index.
     uint32_t oo[4] = {0u, 0u, 0u, 0u};
     int n_old = 0;
     #pragma unroll
@@ -13724,68 +13964,38 @@ __global__ void indexer_fuse_merge_kernel(const uint32_t * __restrict__ mask, co
         if (i < cnt_old) { oo[k] = nc_float_to_ord(si[i]); n_old = k + 1; }
     }
 
-    uint32_t new_tot = 0u;
-    (void) nc_fuse_scan512((uint32_t) __popc(m), s_ws, new_tot);
-    const uint32_t m_tot = cnt_old + new_tot;
-    if (new_tot == 0u && !fin) {   // nothing new: the list as it is (count and tau stay)
-        for (int k = 0; k < n_old; ++k) {
-            const size_t i = t * (size_t) n_sel + (size_t) tid * 4u + (size_t) k;
-            row_out[i] = ri[(size_t) tid * 4u + (size_t) k];
-            sc_out[i]  = si[(size_t) tid * 4u + (size_t) k];
+    uint32_t m_tot = 2048u;
+    if constexpr (!Full) {
+        uint32_t new_tot = 0u;
+        (void) nc_fuse_scan512((uint32_t) __popc(m), s_ws, new_tot);
+        m_tot = cnt_old + new_tot;
+        if (new_tot == 0u && !fin) {   // nothing new: the list as it is (count and tau stay)
+            for (int k = 0; k < (Full ? 4 : n_old); ++k) {
+                const size_t i = t * (size_t) n_sel + (size_t) tid * 4u + (size_t) k;
+                row_out[i] = ri[(size_t) tid * 4u + (size_t) k];
+                sc_out[i]  = si[(size_t) tid * 4u + (size_t) k];
+            }
+            return;
         }
-        return;
     }
-
     // pivot = the n_sel-th largest ord, need = how many rows with ord == pivot are kept (3-pass radix select);
     // fewer than n_sel candidates: everything is kept
     uint32_t pivot = 0u, need = 0xffffffffu;
     if (m_tot >= (uint32_t) n_sel) {
-        if (tid == 0) { s_prefix = 0u; s_rem = (uint32_t) n_sel; }
-        __syncthreads();
-        for (int pass = 0; pass < 3; ++pass) {
-            const int      shift    = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
-            const int      n_bins   = (pass == 2) ? 1024 : 2048;
-            const uint32_t bin_mask = (pass == 2) ? 1023u : 2047u;
-            const uint32_t pfx_mask = (pass == 0) ? 0u : ((pass == 1) ? 0xffe00000u : 0xfffffc00u);
-            const uint32_t pfx      = s_prefix;
-            const uint32_t rem      = s_rem;
-            for (int b = tid; b < n_bins; b += 512) { hist[b] = 0u; }
-            __syncthreads();
-            for (int k = 0; k < n_old; ++k) {
+        auto add_scores = [&](uint32_t *hist, int shift, uint32_t bin_mask, uint32_t pfx_mask, uint32_t pfx) {
+            for (int k = 0; k < (Full ? 4 : n_old); ++k) {
                 if ((oo[k] & pfx_mask) == pfx) { atomicAdd(&hist[(oo[k] >> shift) & bin_mask], 1u); }
             }
             for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
                 const uint32_t o = nc_float_to_ord(dn[__ffs((int) mm) - 1]);
                 if ((o & pfx_mask) == pfx) { atomicAdd(&hist[(o >> shift) & bin_mask], 1u); }
             }
-            __syncthreads();
-            const int base_d = tid * 4;   // this thread's four bins, from the top bin down
-            uint32_t v[4] = {0u, 0u, 0u, 0u};
-            if (base_d < n_bins) {
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) { v[k] = hist[n_bins - 1 - (base_d + k)]; }
-            }
-            uint32_t tot = 0u;
-            uint32_t cur = nc_fuse_scan512(v[0] + v[1] + v[2] + v[3], s_ws, tot);
-            if (base_d < n_bins) {
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const uint32_t nxt = cur + v[k];
-                    if (cur < rem && nxt >= rem) {
-                        s_prefix = pfx | ((uint32_t) (n_bins - 1 - (base_d + k)) << shift);
-                        s_rem    = rem - cur;
-                    }
-                    cur = nxt;
-                }
-            }
-            __syncthreads();
-        }
-        pivot = s_prefix;
-        need  = s_rem;
+        };
+        nc_fuse_threshold(n_sel, s_ws, add_scores, pivot, need);
     }
 
     uint32_t g_o = 0u, e_o = 0u, g_n = 0u, e_n = 0u;
-    for (int k = 0; k < n_old; ++k) {
+    for (int k = 0; k < (Full ? 4 : n_old); ++k) {
         if (oo[k] > pivot) { ++g_o; } else if (oo[k] == pivot) { ++e_o; }
     }
     for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
@@ -13801,7 +14011,7 @@ __global__ void indexer_fuse_merge_kernel(const uint32_t * __restrict__ mask, co
     float *   so = sc_out + t * (size_t) n_sel;
 
     uint32_t gb = bo & 0xffffu, eb = bo >> 16;   // rows before this one with ord > pivot / ord == pivot
-    for (int k = 0; k < n_old; ++k) {
+    for (int k = 0; k < (Full ? 4 : n_old); ++k) {
         const size_t   i = (size_t) tid * 4u + (size_t) k;
         const uint32_t o = oo[k];
         if (o > pivot) {
@@ -22033,7 +22243,8 @@ struct Workspace {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     cublasHandle_t blas = nullptr;   // CUDA without WMMA: Q8_0 / BF16 prompt reading through cuBLAS SGEMM;
                                      // with WMMA: IQ / K dense matrices through w16
-    __half * w16 = nullptr;      // CUDA with WMMA: FP16 strip of dequantised IQ / K rows for prompt reading
+    bool q8_t4 = false;         // opt-in SM75 prompt projection
+    __half * w16 = nullptr;      // CUDA with WMMA: FP16 strip of dequantised IQ / K or Q8 rows
     size_t   w16_cap = 0;        // (halfs)
     float *  w32 = nullptr;      // CUDA without WMMA: FP32 strip of dequantised Q8_0 rows for prefill SGEMM
     size_t   w32_cap = 0;        // (floats)
@@ -22836,6 +23047,10 @@ class cuda_backend final : public backend {
 #endif
 #endif
             devs_[i].ws.has_wmma = devs_[i].has_wmma;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            devs_[i].ws.q8_t4 = prop.major == 7 && prop.minor == 5 && devs_.size() == 1 &&
+                                env_flag("MAYA_NC_Q8_T4") == 1;
+#endif
             devs_[i].ws.integrated = devs_[i].integrated;
             devs_[i].ws.sm_count = (prop.multiProcessorCount > 0) ? prop.multiProcessorCount : 32;
 #if !defined(MAYA_USE_SYCL)
@@ -23170,6 +23385,10 @@ class cuda_backend final : public backend {
         // Keep `idx_batch_cap >= 16` (one WMMA tile) up to 1M context when VRAM allows, and never include `topk * 4`
         // in the divisor (which caused 32 MiB / (2 MiB + 8 KiB) = 15 < 16 at 512K).
         const uint64_t idx_score_row_b = (uint64_t) ((n_ctx_ + 3u) & ~3u) * sizeof(float);
+#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+        resident_idx_ = devs_.size() == 1 && devs_[0].has_wmma && !kv_cfg_.extended() &&
+                        env_flag("MAYA_NC_IDX_FAST") == 1;
+#endif
         mixed_batch_margin_config mixed_bcfg;
         mixed_bcfg.base_batch_max = kBatchMax;
         mixed_bcfg.max_batch_max  = 2048;
@@ -23500,7 +23719,7 @@ class cuda_backend final : public backend {
             const int mqa_cap     = mqa_cap_for(bm, idx_cap);
             const size_t topk_cap = (size_t) std::max(idx_cap, kVerifyWindow);
             const size_t attn_fl  = (pool_alias ? 0u : sc_fl) + (size_t) (h_w * topk_) +
-                                    topk_cap * (size_t) topk_ +
+                                    (resident_idx_ ? std::max(topk_cap, (size_t) bm) : topk_cap) * (size_t) topk_ +
                                     topk_cap * (2048u + 4u + 2u * (size_t) kTopkMaxP) +
                                     (size_t) mqa_cap * (size_t) h_w * (size_t) kMqaSplits * ((size_t) Vd_ + 2u);
             const size_t log_fl   = tp ? (size_t) kVerifyWindow * (size_t) v_n
@@ -27954,7 +28173,8 @@ class cuda_backend final : public backend {
 #endif
             w.scores_attn      = w.take((size_t) (h_w * topk_));
             const size_t topk_cap = (size_t) std::max(w.idx_batch_cap, kVerifyWindow);
-            w.sel              = w.take_i(topk_cap * (size_t) topk_);
+            const size_t sel_cap = resident_idx_ ? std::max(topk_cap, (size_t) batch_max_) : topk_cap;
+            w.sel              = w.take_i(sel_cap * (size_t) topk_);
             w.idx_topk_hist    = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 2048u));
             w.idx_topk_state   = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 4u));
             w.idx_topk_counts  = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * (size_t) (2 * kTopkMaxP)));
@@ -28079,8 +28299,8 @@ class cuda_backend final : public backend {
                     if (iq_gpu_is_iq_or_k(tn.type) && tn.name.find("_exps") == std::string::npos &&
                         tn.name != "token_embd.weight" && tn.name != "output.weight") { iq_dense = true; break; }
                 }
-                if (iq_dense && cublasCreate(&w.blas) == CUBLAS_STATUS_SUCCESS) {
-                    w.w16_cap = (size_t) 8u << 20;  // 16 MiB
+                if ((iq_dense || w.q8_t4) && cublasCreate(&w.blas) == CUBLAS_STATUS_SUCCESS) {
+                    w.w16_cap = (size_t) (iq_dense ? 8u : 6u) << 20;  // 16 or 12 MiB
                     if (cudaMalloc(&w.w16, w.w16_cap * sizeof(__half)) != cudaSuccess) {
                         cudaGetLastError();
                         w.w16 = nullptr;
@@ -28640,6 +28860,31 @@ class cuda_backend final : public backend {
                 NCCK(cudaMalloc(&v.s, (size_t) kVerifyWindow * v.s_bytes));
                 allocs_.emplace_back(l.di, reinterpret_cast<uint8_t *>(v.conv));
                 allocs_.emplace_back(l.di, reinterpret_cast<uint8_t *>(v.s));
+            }
+        }
+        // The prepared CPU copies are valid only for stationary RAM slots.
+        // This opt-in uses extra RAM, without changing DMA or decode storage.
+        if (env_flag("MAYA_NC_IQ_PREFILL_PACK") == 1 && cpu_moe_ && any_ram_ && !any_ssd_ &&
+            !tp_ && !mixed_helper_ && !rhelper_lead_ && !promote_enabled_ && !use_vram_stage_ &&
+            moe_numa_n_ == 1 && !moe_cpu_pool_ptrs_.empty() && L_ == 768 && Fx_ == 4096) {
+            uint64_t max_bytes = 0;
+            for (const auto & l : layers_) {
+                max_bytes += uint64_t(l.n_ram) * 2 * (768 * 4096 / 256) * 134;
+            }
+            const uint64_t free_ram = host_mem_available_bytes();
+            if (free_ram != ~uint64_t{0} && free_ram > max_bytes + (8ull << 30)) {
+                uint64_t bytes = 0;
+                for (const auto & l : layers_) {
+                    if (l.ram_n_parts != 1 || !l.n_ram || l.cpu_in_place) { continue; }
+                    bytes += iq_prepare_prefill(*moe_cpu_pool_ptrs_[0], moe_iq_cpu_scratch_, l.ffn_up_exps.type,
+                                                l.up_ram_parts[0], l.up_part_stride, l.n_ram);
+                    bytes += iq_prepare_prefill(*moe_cpu_pool_ptrs_[0], moe_iq_cpu_scratch_, l.ffn_down_exps.type,
+                                                l.dn_ram_parts[0], l.dn_part_stride, l.n_ram);
+                }
+                ram_bytes_ += bytes;
+                std::fprintf(stderr, "nemochonk: prepared CPU prefill weights %.2f GiB\n", (double) bytes / (1ull << 30));
+            } else {
+                std::fprintf(stderr, "nemochonk: skipping prepared CPU prefill weights (RAM headroom)\n");
             }
         }
         if (cpu_moe_ && any_ram_) {
@@ -30614,7 +30859,7 @@ class cuda_backend final : public backend {
             throw error("append: invalid verify_window size");
         }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-        if (in.tokens) { dhead_note(in.tokens, in.n); }   // MAYA_NC_MTP_DRAFT_VOCAB: the conversation's own tokens
+        if (in.tokens) { draft_map_note(in.tokens, in.n); dhead_note(in.tokens, in.n); }   // MAYA_NC_MTP_DRAFT_VOCAB: the conversation's own tokens
 #endif
         ++pool_tick_;
         if (in.n > 0) { idx_ensure(st, len0 + in.n); }   // index pages for the new rows, before any change
@@ -31980,6 +32225,7 @@ class cuda_backend final : public backend {
     bool kv_auto_ = false;
     int64_t kv_switch_ = 524288;
     bool kv_stream_on_ = false;
+    bool resident_idx_ = false;   // retain all prompt selections for the single-card fused indexer
     // KV staging: per-device VRAM staging of one sparse layer's whole K/V history for prefill past the
     // resident window, so prompts run the tensor-core attention kernels instead of per-row reads of mapped host RAM.
     std::vector<uint8_t *> kv_stage_k_, kv_stage_v_;
@@ -32009,6 +32255,87 @@ class cuda_backend final : public backend {
     std::vector<LayerGpu> mtp_tp_;
     std::vector<DevMat> mtp_output_tp_;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // Single-card Q8 draft head. A small table redirects rows into the real
+    // weight matrix, avoiding a second copy of its weights. The verifier
+    // continues to read all vocabulary rows. A fixed portion follows the
+    // supplied frequency list and a ring follows the active conversation.
+    std::vector<int32_t> draft_ids_;
+    std::vector<uint8_t> draft_seen_;
+    int32_t * draft_map_ = nullptr;
+    size_t draft_base_ = 0, draft_next_ = 0;
+
+    void draft_map_init(int di) {
+        const char * count = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB");
+        const char * file = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_FILE");
+        const char * dyn = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_DYN");
+        if (tp_ || repeatable_ || devs_.size() != 1 || di != 0 || !count || !*count ||
+            ((!file || !*file) && (!dyn || !*dyn)) || mtp_output_.type != T_Q8_0 ||
+            !mtp_output_.q8_q || !mtp_output_.q8_d || nc_q8_float() || E_ > 4096 || (E_ & 31)) { return; }
+        const int v = std::atoi(count);
+        const int n = std::max(1024, v) & ~7;
+        if (v <= 0 || n >= (int) m_.hp.n_vocab) { return; }
+        draft_seen_.resize(m_.hp.n_vocab);
+        auto add = [&](int32_t id) {
+            if ((size_t) id >= draft_seen_.size() || draft_seen_[id] || (int) draft_ids_.size() >= n) { return; }
+            draft_seen_[id] = 1;
+            draft_ids_.push_back(id);
+        };
+        if (file && *file) {
+            FILE * f = std::fopen(file, "rb");
+            if (!f) { throw error("cannot open MAYA_NC_MTP_DRAFT_VOCAB_FILE"); }
+            int32_t id;
+            while ((int) draft_ids_.size() < n && std::fread(&id, sizeof(id), 1, f) == 1) { add(id); }
+            std::fclose(f);
+        }
+        for (int i = 0; (int) draft_ids_.size() < n; ++i) { add(i); }
+        const int extra = dyn && *dyn ? std::atoi(dyn) : 2048;
+        draft_base_ = n - std::clamp(extra, 0, n - 1024);
+        draft_next_ = draft_base_;
+        std::sort(draft_ids_.begin(), draft_ids_.begin() + draft_base_);
+        cudaSetDevice(devs_[di].runtime);
+        NCCK(cudaMalloc(&draft_map_, (size_t) n * sizeof(int32_t)));
+        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(draft_map_));
+        NCCK(cudaMemcpy(draft_map_, draft_ids_.data(), (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice));
+        std::fprintf(stderr, "nemochonk: Q8 MTP mapped draft rows: %zu fixed + %zu dynamic, verifier %u\n",
+                     draft_base_, draft_ids_.size() - draft_base_, (unsigned) m_.hp.n_vocab);
+    }
+
+    void draft_map_note(const int32_t * tokens, int64_t n) {
+        if (!draft_map_ || draft_base_ == draft_ids_.size()) { return; }
+        const size_t start = draft_next_;
+        bool wrapped = false;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t id = tokens[i];
+            if ((size_t) id >= draft_seen_.size() || draft_seen_[id]) { continue; }
+            draft_seen_[draft_ids_[draft_next_]] = 0;
+            draft_seen_[id] = 1;
+            draft_ids_[draft_next_++] = id;
+            if (draft_next_ == draft_ids_.size()) { draft_next_ = draft_base_; wrapped = true; }
+        }
+        if (!wrapped && start == draft_next_) { return; }
+        const size_t lo = wrapped ? draft_base_ : start;
+        const size_t hi = wrapped ? draft_ids_.size() : draft_next_;
+        cudaSetDevice(devs_[0].runtime);
+        NCCK(cudaMemcpy(draft_map_ + lo, draft_ids_.data() + lo, (hi - lo) * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+
+    void draft_map_project(Workspace & w, const float * x, bool top, cudaStream_t stream) {
+        const int n = (int) draft_ids_.size();
+        const int parts = std::min(256, std::max(1, w.n_sm * 4));
+        if (top) {
+            gemv_q8_0_output_fused_cuda_kernel<true, true><<<parts, 256, 0, stream>>>(
+                mtp_output_.q8_q, mtp_output_.q8_d, x, n, (int) E_,
+                w.part_max, w.part_id, w.part_sum, draft_map_);
+            logits_online_final_kernel<<<1, 256, 0, stream>>>(
+                w.part_max, w.part_id, w.part_sum, parts, w.id_scalar, w.ptop_scalar);
+        } else {
+            gemv_q8_0_output_fused_cuda_kernel<false, true, true><<<parts, 256, 0, stream>>>(
+                mtp_output_.q8_q, mtp_output_.q8_d, x, n, (int) E_,
+                nullptr, nullptr, nullptr, draft_map_, w.logits);
+        }
+        NCCK(cudaGetLastError());
+    }
+
     // The draft head (MAYA_NC_MTP_DRAFT_VOCAB with tensor parallelism). A draft step reads the whole head: every
     // GPU its shard of n_vocab rows. Here every GPU also holds a gathered copy of the rows of a short list of
     // likely tokens, its share of it, and the draft steps (the top token and its confidence; the compact summary
@@ -32723,7 +33050,7 @@ class cuda_backend final : public backend {
         const bool            stp  = (str_rec != nullptr);
         const uint8_t * const keys = stp ? kv.st_k : kv.idx_k;
         const int32_t * const pth  = stp ? kv.st_pth : nullptr;
-        if (!on || !w.has_wmma || Ih_ != 4u || Id_ != 128u || idx_kv_mode() != 1 || topk_ < 1 || topk_ > 2048 ||
+        if (!on || !w.has_wmma || Ih_ != 4u || Id_ != 128u || (idx_kv_mode() != 1 && !(resident_idx_ && idx_kv_mode() == 2)) || topk_ < 1 || topk_ > 2048 ||
             w.scores_idx == nullptr || (dst == nullptr && !stp) || keys == nullptr || (stp && pth == nullptr)) { return 0; }
         const int cap = w.idx_batch_cap;
         if (cap < 16 || (cap & 3) != 0 || pos0 + (int64_t) t0 + 1 <= (int64_t) topk_ ||
@@ -32734,6 +33061,8 @@ class cuda_backend final : public backend {
         if (nf < 32) { return 0; }
         static const int tp_env  = [] { const char * v = std::getenv("MAYA_NC_IDX_FAST_ROWS"); return v ? std::atoi(v) : 0; }();
         static const int tpc_env = [] { const char * v = std::getenv("MAYA_NC_IDX_FAST_TPC"); return v ? std::atoi(v) : 0; }();
+        static const bool sm75 = env_flag("MAYA_NC_IDX_T4") == 1;
+        const bool packed = sm75 && resident_idx_ && !stp && topk_ == 2048 && idx_kv_mode() == 2;
         const size_t n_sel   = (size_t) topk_;
         const size_t per_tok = ((size_t) kFuseSlice + 512u + 4u * n_sel + 4u) * 4u;   // bytes of scratch per query row
         const size_t avail   = (size_t) cap * (size_t) w.idx_score_stride * sizeof(float);
@@ -32772,16 +33101,29 @@ class cuda_backend final : public backend {
             for (int r = 0; r < nr; ++r) {
                 const bool fin = !stp && (r == nr - 1);
                 const int  g0  = stp ? pth[(size_t) (kPtMax + r)] * kFuseSlice : r * kFuseSlice;   // the slice's global first row
-                indexer_fuse_score_kernel<<<dim3((unsigned) (kFuseSlice / 128), (unsigned) grid_for(Tn, tpc), 1u), 256, 0, st>>>(
-                    w.idx_q + (size_t) tA * (size_t) iqdim, w.idx_w + (size_t) tA * (size_t) Ih_, keys,
-                    r * kFuseSlice, Tn, nvb, tpc, stt, reinterpret_cast<uint16_t *>(mask), dense, (int) topk_,
-                    g0 - r * kFuseSlice);
+                auto score = [&](auto mode) {
+                    indexer_fuse_score_kernel<decltype(mode)::value><<<dim3((unsigned) (kFuseSlice / 128), (unsigned) grid_for(Tn, tpc), 1u), 256, 0, st>>>(
+                        w.idx_q + (size_t) tA * (size_t) iqdim, w.idx_w + (size_t) tA * (size_t) Ih_, keys,
+                        r * kFuseSlice, Tn, nvb, tpc, stt, reinterpret_cast<uint16_t *>(mask), dense, (int) topk_,
+                        g0 - r * kFuseSlice, idx_kv_mode() == 2);
+                };
+                if (packed) { score(std::true_type{}); } else { score(std::false_type{}); }
                 NCCK(cudaGetLastError());
                 idxtm_mark(1, st);
-                indexer_fuse_merge_kernel<<<(unsigned) Tn, 512, 0, st>>>(
-                    mask, dense, (r & 1) ? row_b : row_a, (r & 1) ? sc_b : sc_a, (r & 1) ? row_a : row_b,
-                    (r & 1) ? sc_a : sc_b, stt, g0, (int) topk_,
-                    fin ? dst + (size_t) tA * n_sel : nullptr);
+                auto merge = [&](auto full) {
+                    indexer_fuse_merge_kernel<decltype(full)::value><<<(unsigned) Tn, 512, 0, st>>>(
+                        mask, dense, (r & 1) ? row_b : row_a, (r & 1) ? sc_b : sc_a, (r & 1) ? row_a : row_b,
+                        (r & 1) ? sc_a : sc_b, stt, g0, (int) topk_,
+                        fin ? dst + (size_t) tA * n_sel : nullptr);
+                };
+                if (packed && r == 0) {
+                    indexer_fuse_first_kernel<<<(unsigned) Tn, 512, 0, st>>>(
+                        dense, nvb, (int) topk_, row_b, sc_b, stt, fin ? dst + (size_t) tA * n_sel : nullptr);
+                } else if (packed) {
+                    merge(std::true_type{});
+                } else {
+                    merge(std::false_type{});
+                }
                 NCCK(cudaGetLastError());
                 idxtm_mark(2, st);
             }
@@ -35693,6 +36035,9 @@ class cuda_backend final : public backend {
             }
             const gguf_tensor * mo = m_.mtp_output ? m_.mtp_output : m_.output;
             mtp_output_ = (mo == m_.output) ? output_ : mat_packed(mo);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            draft_map_init(di);
+#endif
         }
     }
 
@@ -37092,6 +37437,40 @@ class cuda_backend final : public backend {
         return launch_q8f(ws, &m, &y, &y_stride, 1, x, x_stride, (int) w.n_in, T, relu2, st);
     }
 #endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // Multiply a prepared FP16 activation batch by the packed Q8 projection.
+    // Use the same FP32 accumulation as the native Turing WMMA kernel. The
+    // default cuBLAS heuristic can split K and change the reduction order.
+    static bool q8_t4_project(Workspace & ws, const DevMat & w, const __half * x, const float * scale,
+                              float * y, int stride, int T, cudaStream_t st) {
+        if (!ws.q8_t4 || !ws.w16 || !ws.blas || !w.q8_q || !w.q8_d || T < 512 ||
+            w.n_in % 128 || w.n_out % 128) { return false; }
+        const int k = (int) w.n_in, rows = (int) w.n_out;
+        const int strip = std::min(rows, (int) (ws.w16_cap / k / 128) * 128);
+        if (strip < 128 || cublasSetStream(ws.blas, st) != CUBLAS_STATUS_SUCCESS) { return false; }
+        const float alpha = 1.0f, beta = 0.0f;
+        for (int row = 0; row < rows; row += strip) {
+            const int n   = std::min(rows - row, strip);
+            const int n16 = n * k / 16;
+            const size_t offset = (size_t) row * k;
+            q8_t4_unpack_kernel<<<grid_for(n16, 256), 256, 0, st>>>(
+                w.q8_q + offset / 16, w.q8_d + offset / 32, ws.w16, n16);
+            NCCK(cudaGetLastError());
+            if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, T, k, &alpha, ws.w16, CUDA_R_16F, k,
+                             x, CUDA_R_16F, k, &beta, y + row, CUDA_R_32F, stride, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_ALGO6_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                return false;  // caller rewrites the entire projection on the same stream
+            }
+        }
+        if (scale) {
+            scale_y_cols_kernel<<<dim3((unsigned) grid_for(rows, 256), (unsigned) T), 256, 0, st>>>(
+                y, scale, 0, rows, stride, T);
+            NCCK(cudaGetLastError());
+        }
+        return true;
+    }
+#endif
+
     void launch_gemm(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y, int y_stride,
                      int T, bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (T <= 0 || w.n_out <= 0 || w.n_in <= 0) { return; }
@@ -37205,6 +37584,7 @@ class cuda_backend final : public backend {
                 static const bool no_wmma_k64_q8 = (env_flag("MAYA_NC_NO_WMMA_K64") == 1);
                 static const bool no_cuda_wmma_128_q8 = (env_flag("MAYA_NC_NO_CUDA_WMMA_128") == 1);
                 if (!no_cuda_wmma_128_q8 && !no_wmma_k64_q8 && T >= 128 && n_out >= 512 && (n_in % 64) == 0) {
+                    if (!relu2 && q8_t4_project(ws, w, ws.x16, ws.x16_scale, y, y_stride, T, st)) { return; }
                     const dim3 grid((unsigned) grid_for(T, 128), (unsigned) grid_for(n_out, 128), 1u);
                     if (relu2) {
                         gemm_q8_0_wmma_128x128_k64_cuda_kernel<true, false><<<grid, 256, 0, st>>>(
@@ -38039,7 +38419,17 @@ class cuda_backend final : public backend {
                         out, (int) E_, (int) E_, width, T);
                 }
             } else {
-                if (!no_cuda_wmma_128 && width >= 512) {
+                if (!no_cuda_wmma_128 && width >= 512 && up.n_out == width && dn.n_in == width &&
+                    up.n_in == E_ && dn.n_out == E_ &&
+                    q8_t4_project(ws, up, ws.x16, nullptr, ws.buf_a, width, T, st)) {
+                    // The input has been consumed. Store the half activation in
+                    // x16 so the FP32 GEMM result in buf_a remains disjoint.
+                    q8_t4_relu2_kernel<<<dim3((unsigned) grid_for(width, 256), (unsigned) T), 256, 0, st>>>(
+                        ws.buf_a, ws.x16_scale, ws.x16, width);
+                    NCCK(cudaGetLastError());
+                    mid_h = ws.x16;
+                    if (q8_t4_project(ws, dn, mid_h, nullptr, out, (int) E_, T, st)) { return; }
+                } else if (!no_cuda_wmma_128 && width >= 512) {
                     gemm_q8_0_wmma_128x128_k64_cuda_kernel<true, true><<<dim3((unsigned) grid_for(T, 128), (unsigned) grid_for(width, 128), 1u), 256, 0, st>>>(
                         up.d, up.q8_q, up.q8_d, ws.x16, ws.x16_scale,
                         ws.buf_a, width, width, (int) E_, T, mid_h);
@@ -39584,7 +39974,8 @@ class cuda_backend final : public backend {
         return false;
 #else
         static const int en = env_flag("MAYA_NC_PREFILL_EARLY_MOE");
-        if (en == 0 || !cpu_moe_shortcut_overlap_ || T < 128 || l.has_helper || tp_ || l.has_ssd) { return false; }
+        const int threshold = en == 1 ? kVerifyWindow + 1 : 128;
+        if (en == 0 || !cpu_moe_shortcut_overlap_ || T < threshold || l.has_helper || tp_ || l.has_ssd) { return false; }
         if (l.cpu_in_place || l.n_ram == 0 || l.ram_n_parts <= 0) { return false; }
         return can_cpu_moe_here(l, T);
 #endif
@@ -43858,6 +44249,7 @@ class cuda_backend final : public backend {
         const std::function<int32_t *(int, int)> str_rec_fn = str_rec_at;
 #endif
         int sp_batch_idx = 0;
+        int resident_end = 0;
         for (int t0 = 0; t0 < T && !(bc_chunk && bc_peer && !stp); ) {
             bool do_sel = false;
             int  tb     = 0;
@@ -43913,7 +44305,19 @@ class cuda_backend final : public backend {
                 tb = std::max(1, max_tb);
             }
             if (kv.ring_k) { tb = std::min(tb, w.mqa_batch_cap); }
-            if (do_sel && (!bc_peer || stp)) {
+            // With resident KV, score all remaining prompt queries once.
+            // Reuse the regular attention batches and the reference path for
+            // any tail too short for WMMA. Never touch decode graphs.
+#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+            if (resident_idx_ && do_sel && !kv_stream_on_ && !use_d_pos0 && !tp_ && !sel_only_ &&
+                T <= batch_max_ && T - t0 >= 32 && t0 >= resident_end && fast_mqa) {
+                resident_end = t0 + idx_fast_run(kv, w, pos0, t0, T, w.sel, st);
+            }
+#endif
+            const bool resident_sel = t0 < resident_end;
+            if (resident_sel) { tb = std::min(tb, resident_end - t0); }
+            const int32_t * batch_sel = resident_sel ? w.sel + (size_t) t0 * (size_t) topk_ : w.sel;
+            if (!resident_sel && do_sel && (!bc_peer || stp)) {
                 if (fast_idx) {
                     idxtm_mark(0, st);
                     // a striped GPU scores its local rows (compact local index): grids and top-k splits follow
@@ -43958,6 +44362,28 @@ class cuda_backend final : public backend {
                                                                   (unsigned) grid_for(tb, 16), 1u), 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                             kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                        NCCK(cudaGetLastError());
+                    } else
+#endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                    if (tb >= 1 && tb <= 8 && Ih_ == 4u && idx_mode == 2 && !stp && !tp_ &&
+                        env_flag("MAYA_NC_IDX_VERIFY") == 1) {
+                        const float * q = w.idx_q + (size_t) t0 * (size_t) iqdim;
+                        const float * weight = w.idx_w + (size_t) t0 * 4u;
+                        // Match the grouping to the number of queries, avoiding partial tiles.
+                        auto launch = [&](auto kernel) {
+                            kernel(q, weight, idx_rd, w.scores_idx, w.idx_score_stride, tb,
+                                   (int) (pos0 + t0 + 1), t0, d_p, w.sm_count, st);
+                        };
+                        // An entire draft of five to seven rows fits in registers
+                        // with four warps per block. Reuse each Q8 key across it.
+                        if (tb == 7) { launch(launch_indexer_q8_reg<7, 128>); }
+                        else if (tb == 6) { launch(launch_indexer_q8_reg<6, 128>); }
+                        else if (tb == 5) { launch(launch_indexer_q8_reg<5, 128>); }
+                        else if (tb % 4 == 0) { launch(launch_indexer_q8_reg<4, 128>); }
+                        else if (tb == 3) { launch(launch_indexer_q8_reg<3, 256>); }
+                        else if (tb == 2) { launch(launch_indexer_q8_reg<2, 128>); }
+                        else { launch(launch_indexer_q8_reg<1, 128>); }
                         NCCK(cudaGetLastError());
                     } else
 #endif
@@ -44026,7 +44452,7 @@ class cuda_backend final : public backend {
             }
             // debug (MAYA_NC_IDX_SEL_DUMP), from the GPU that made them (a striped chunk: at its window's chain step)
             if (do_sel && !bc_peer && !use_d_pos0 && seld_on_ != 0 && !(stp && bc_chunk)) {
-                if (bc_on || !tp_ || kv.di == 0) { seld_note(kv, w.sel, pos0 + t0, tb, st); }
+                if (bc_on || !tp_ || kv.di == 0) { seld_note(kv, batch_sel, pos0 + t0, tb, st); }
             }
             if (bc_on && !bc_chunk && do_sel && !bc_peer) {
                 if (bc_grp_row0_ + t0 + tb > kBcRecvRows) { throw error("nemochonk: TP selection broadcast step too large"); }
@@ -44053,7 +44479,7 @@ class cuda_backend final : public backend {
                 continue;
             }
             const int32_t * sel_d = do_sel ? (bc_peer ? bc_recv_[kv.di] + (size_t) (bc_grp_row0_ + t0) * (size_t) topk_
-                                                      : w.sel) : nullptr;
+                                                      : batch_sel) : nullptr;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             if (kv.ring_k) {
                 static_assert(kMqaSplits == kvarn::attn::splits);
@@ -44898,6 +45324,12 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, sst));
             }
             if (want_logits) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                if (draft_map_ && !want_full_logits && (want_top || vocab_override == (int) draft_ids_.size())) {
+                    draft_map_project(w, last_h_src, want_top, sst);
+                    return;
+                }
+#endif
 #if defined(MAYA_USE_HIP)
                 if (want_top && !want_full_logits && bf16_gemv_mode_ > 0 && !w.integrated &&
                     mtp_output_.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
@@ -45160,6 +45592,16 @@ class cuda_backend final : public backend {
             }
             if (want_logits) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                if (draft_map_ && !want_full_logits && (want_top || vocab_override == (int) draft_ids_.size())) {
+                    draft_map_project(w, last_h_src, want_top, st0);
+                    if (want_top && best_out && p_top_out) {
+                        NCCK(cudaMemcpyAsync(best_out, w.id_scalar, sizeof(int32_t), cudaMemcpyDeviceToHost, st0));
+                        NCCK(cudaMemcpyAsync(p_top_out, w.ptop_scalar, sizeof(float), cudaMemcpyDeviceToHost, st0));
+                        NCCK(cudaStreamSynchronize(st0));
+                        if (*best_out == 0x7fffffff || *p_top_out < 0.f) { *best_out = -1; *p_top_out = 0.f; }
+                    }
+                    return;
+                }
                 static const int mtp_dv_env2 = []() {
                     if (const char * e = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB"); e && *e) {
                         const int v = std::atoi(e);
@@ -48107,6 +48549,9 @@ class cuda_backend final : public backend {
         const int nd = tp_ ? tp_n_ : 1;
         std::vector<const std::vector<int32_t> *> dh_map;   // a GPU's row -> token (empty: the whole head)
 #if !defined(MAYA_USE_HIP)
+        if (!tp_ && draft_map_ && eff_nv_override == (int) draft_ids_.size()) {
+            dh_map.push_back(&draft_ids_);
+        }
         if (dh_rows && nd > 1 && dhead_.size() == (size_t) nd) {
             for (int di = 0; di < nd; ++di) { dh_map.push_back(&dhead_[(size_t) di].hmap); }
         }

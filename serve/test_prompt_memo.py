@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from serve import loop_guard  # noqa: E402
 from serve.frontend import ChatTemplate, LiteralMemo, literal_tags, mark_literals, openai_to_messages  # noqa: E402
-from serve.server import (MockEngine, Service, deepseek_restore_points, deepseek_restore_points_fast,  # noqa: E402
+from serve.server import (MockEngine, PromptMemo, Service, deepseek_restore_points, deepseek_restore_points_fast,  # noqa: E402
                           join_ids_memo)
 from strata_tokenizer import BYTE_TO_UNICODE, Tokenizer  # noqa: E402
 
@@ -356,6 +356,33 @@ class SameIdsRealTokenizers(SameIds):
 
 
 class LiteralMemoSame(unittest.TestCase):
+    def test_tekken_reserved_and_tool_literals(self):
+        controls = ["[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]"]
+        controls += [f"<SPECIAL_{i}>" for i in range(972)]
+        tok = make_tokenizer("tekken", controls, [])
+        tags = literal_tags(controls)
+        memo = LiteralMemo(tags)
+        prompt = PromptMemo(tok, tags)
+        for text in ("x = '[INST]'\n" * 100, "<SPECIAL_0><SPECIAL_971>", "<SPECIAL_12345>", "no tags"):
+            message = [{"role": "user", "content": text}]
+            marked, tools, changed = memo.mark_literals(message, None)
+            self.assertEqual((marked, tools, changed), mark_literals(message, None, tags))
+            part = "[INST]" + marked[0]["content"] + "[/INST]"
+            want = [tok.special_tokens["[INST]"]] + tok.encode(text) + [tok.special_tokens["[/INST]"]]
+            self.assertEqual(prompt.encode(part, changed), want)
+            self.assertEqual(prompt.encode(part + "More", changed), want + tok.encode("More"))
+
+    def test_ambiguous_closing_token(self):
+        for longer in ("[/INST]more", "x[/INST]more"):
+            tok = make_tokenizer("tekken", ["[INST]", "[/INST]", longer], [])
+            memo = PromptMemo(tok, {})
+            for text in ("[INST]x[/INST]", "[INST]x[/INST]more"):
+                self.assertEqual(memo.encode(text, False), tok.encode(text, parse_special=True))
+
+    def test_nonconsecutive_literal_marks(self):
+        memo = PromptMemo(None, {"a": "A", "b": "B", "c": "D"})
+        self.assertEqual(memo._unmark("ABCD", 0, 0)[0], "abCc")
+
     def test_the_same_as_mark_literals(self):
         for name, (_, pre, control, user) in MODELS.items():
             tags = literal_tags(control + user)

@@ -51,6 +51,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 
 namespace nc {
@@ -73,6 +74,14 @@ __device__ __forceinline__ float iq_load_f16(const uint8_t * p) {
 
 __device__ __forceinline__ uint16_t iq_ld_u16(const uint8_t * p) {
     return (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+}
+
+template <bool Aligned>
+__device__ __forceinline__ uint32_t iq_pair_u16(const uint8_t * p) {
+#if defined(__CUDA_ARCH__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if constexpr (Aligned) { return __ldg(reinterpret_cast<const uint16_t *>(p)); }
+#endif
+    return iq_ld_u16(p);
 }
 
 __device__ __forceinline__ uint32_t iq_ld_u32(const uint8_t * p) {
@@ -223,7 +232,7 @@ __device__ __forceinline__ float iq_warp_load_dmin(const uint8_t * __restrict__ 
 // Decode 8 consecutive weights (sub-block ib in 0..7, group l in 0..3 -> elements 32*ib + 8*l .. +7)
 // into two packed int8x4 words (wlo, whi), float scale db, and optional subtracted min_v (0 for IQ/Q3_K/Q6_K).
 // Exact weight value j is: db * (float)((int8_t)w[j]) - min_v.
-template <uint32_t TYPE, bool UseSmemTab = true>
+template <uint32_t TYPE, bool UseSmemTab = true, bool Aligned = false>
 __device__ __forceinline__ void iq_decode8_d(const uint8_t * __restrict__ blk, const uint32_t * __restrict__ s_tab,
                                              float d_raw, float dmin_raw,
                                              int ib, int l, int32_t & wlo, int32_t & whi, float & db, float & min_v) {
@@ -282,11 +291,13 @@ __device__ __forceinline__ void iq_decode8_d(const uint8_t * __restrict__ blk, c
         whi = iq_sgn4(ghi, sgn >> 4);
     } else if constexpr (TYPE == T_IQ3_XXS) {
         const float    d   = d_raw * 0.25f;
-        const uint32_t aux = iq_ld_u32(blk + 66 + 4 * ib);
+        const uint8_t * a = blk + 66 + 4 * ib;
+        const uint32_t aux = Aligned ? iq_pair_u16<true>(a) | (iq_pair_u16<true>(a + 2) << 16) : iq_ld_u32(a);
         db = d * (float) (2 * (int) (aux >> 28) + 1);
         const uint32_t sgn = iq_ksigns8(aux >> (7 * l));
-        const uint32_t i0  = blk[2 + 8 * ib + 2 * l];
-        const uint32_t i1  = blk[2 + 8 * ib + 2 * l + 1];
+        const uint32_t pair = iq_pair_u16<Aligned>(blk + 2 + 8 * ib + 2 * l);
+        const uint32_t i0   = pair & 255u;
+        const uint32_t i1   = pair >> 8;
         const uint32_t g0  = UseSmemTab ? s_tab[i0] : iq_ldg_u32(&iq3xxs_grid[i0]);
         const uint32_t g1  = UseSmemTab ? s_tab[i1] : iq_ldg_u32(&iq3xxs_grid[i1]);
         wlo = iq_sgn4(g0, sgn);
@@ -295,7 +306,7 @@ __device__ __forceinline__ void iq_decode8_d(const uint8_t * __restrict__ blk, c
         const uint32_t sc  = blk[106 + (ib >> 1)];
         const int      s   = (ib & 1) ? (int) (sc >> 4) : (int) (sc & 15u);
         db = d_raw * (float) (1 + 2 * s);
-        const uint32_t q2  = iq_ld_u16(blk + 2 + 8 * ib + 2 * l);
+        const uint32_t q2  = iq_pair_u16<Aligned>(blk + 2 + 8 * ib + 2 * l);
         const uint32_t hb  = blk[66 + ib];
         const uint32_t sgn = blk[74 + 4 * ib + l];
         const uint32_t i0  = (q2 & 255u) | ((hb << (8 - 2 * l)) & 256u);
@@ -613,6 +624,8 @@ __device__ __forceinline__ void iq_moe_up_chunk(const uint8_t * __restrict__ r, 
 }
 
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+#include "nc_iq_decode.cuh"
+
 // Ultra-lean T=1 (max_u <= 16) CUDA grouped IQ up kernel: zero CM>1 register arrays, zero SMEM, 100% occupancy.
 template <uint32_t TYPE>
 __global__ void moe_up_iq_grouped_dp4a_t1_kernel(const uint8_t * __restrict__ W,
@@ -2319,6 +2332,15 @@ void launch_up_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * tabl
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
     const bool use_t1    = (T_hint > 0) ? (T_hint == 1) : (max_u <= 16);
     const bool use_small = (T_hint > 0) ? (T_hint <= 8) : (max_u <= 128);
+    if constexpr (TYPE == T_IQ2_S || TYPE == T_IQ3_S || TYPE == T_IQ3_XXS) {
+        if ((use_small || (T_hint > 8 && T_hint < 32)) && n_in == 768 && n_out == 4096 && iq_fixed_decode_enabled()) {
+            iq_fixed_decode_kernel<TYPE, false><<<grid, 256, 0, st>>>(
+                W, table, expert_stride, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                nullptr, xq, xd, y, wave_local);
+            NC_IQ_CK(cudaGetLastError());
+            return;
+        }
+    }
     if (use_t1) {
         moe_up_iq_grouped_dp4a_t1_kernel<TYPE><<<grid, 256, 0, st>>>(
             W, table, expert_stride, n_in, n_out, k, uniq_eids, exp_off, sorted_pairs, d_n_uniq, xq, xd, y, wave_local);
@@ -2349,6 +2371,15 @@ void launch_down_grouped_dp4a_impl(const uint8_t * W, const uint8_t * const * ta
     const dim3 grid((unsigned) iq_grid_for(n_out, 8), (unsigned) max_u, 1u);
     const bool use_t1    = (T_hint > 0) ? (T_hint == 1) : (max_u <= 16);
     const bool use_small = (T_hint > 0) ? (T_hint <= 8) : (max_u <= 128);
+    if constexpr (TYPE == T_IQ2_S || TYPE == T_IQ3_S || TYPE == T_IQ3_XXS) {
+        if ((use_small || (T_hint > 8 && T_hint < 32)) && n_in == 4096 && n_out == 768 && iq_fixed_decode_enabled()) {
+            iq_fixed_decode_kernel<TYPE, true><<<grid, 256, 0, st>>>(
+                W, table, expert_stride, 1, uniq_eids, exp_off, sorted_pairs, d_n_uniq,
+                wts, xq, xd, slot_out, wave_local);
+            NC_IQ_CK(cudaGetLastError());
+            return;
+        }
+    }
     if (use_t1) {
         moe_down_slot_iq_grouped_dp4a_t1_kernel<TYPE><<<grid, 256, 0, st>>>(
             W, table, expert_stride, n_in, n_out, uniq_eids, exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local);

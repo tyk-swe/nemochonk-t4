@@ -3448,11 +3448,25 @@ class PromptMemo:
         self.tok, self.marks, self.keep = tok, {v: k for k, v in literals.items()}, keep
         self.pat = getattr(tok, "_special_re", None)
         self.longest = max((len(s) for s in getattr(tok, "special_tokens", None) or ()), default=0)
+        # An appended reply cannot change a matched closing delimiter
+        # unless another special spans the entire delimiter. A terminal
+        # [/INST] can otherwise cost a second tokenization of a huge file.
+        specials = getattr(tok, "special_tokens", None) or {}
+        self.stable_ends = tuple(tag for tag in ("[/INST]", "[/TOOL_RESULTS]", "[/AVAILABLE_TOOLS]")
+                                 if tag in specials and not any(tag in s and s != tag for s in specials))
         self.entries = []   # the newest last
         self.lock = threading.Lock()
         self.mark_re = None
         if self.marks:
-            self.mark_re = re.compile("[" + "".join(map(re.escape, self.marks)) + "]")
+            # literal_tags assigns consecutive private-use characters. Listing
+            # a thousand non-BMP literals individually makes re scan the
+            # entire class for every ordinary character in a source file.
+            first, last = min(self.marks), max(self.marks)
+            if (all(len(s) == 1 for s in self.marks) and
+                    ord(last) - ord(first) + 1 == len(self.marks) and len(self.marks) > 2):
+                self.mark_re = re.compile(f"[{re.escape(first)}-{re.escape(last)}]")
+            else:
+                self.mark_re = re.compile("[" + "".join(map(re.escape, self.marks)) + "]")
 
     def usable(self) -> bool:
         return self.pat is not None and hasattr(self.tok, "_encode_segment")
@@ -3521,7 +3535,12 @@ class PromptMemo:
                 c = bisect.bisect_left(mpos, best_l)
                 t_l = best_l if c == 0 else spans[c - 1][1] + (best_l - mpos[c - 1] - 1)
                 # the last token that ended `longest` before it, whose end no span of plain text lies across
-                k = bisect.bisect_right(cuts, (t_l - self.longest, 1 << 62)) - 1
+                k = bisect.bisect_right(cuts, (t_l, 1 << 62)) - 1
+                if k >= 0 and cuts[k][0] > t_l - self.longest:
+                    end, count = cuts[k]
+                    if not any(self.tok.special_tokens[tag] == best["ids"][count - 1]
+                               and best["text"].endswith(tag, 0, end) for tag in self.stable_ends):
+                        k = bisect.bisect_right(cuts, (t_l - self.longest, 1 << 62)) - 1
                 while k >= 0:
                     b = cuts[k][0]
                     c_sp = bisect.bisect_right(spans, (b, -1))       # (the spans starting before b)

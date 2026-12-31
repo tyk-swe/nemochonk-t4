@@ -10,11 +10,14 @@
 #include "nc_threads.h"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace nc {
 
+struct CpuIqPrefill;
 struct CpuIqMoeScratch {
+    std::shared_ptr<CpuIqPrefill> prefill;
     std::vector<uint8_t> xq;         // quantized latent activations [T, x_act_bytes]
     std::vector<uint8_t> hq;         // quantized hidden activations [n_pairs, h_act_bytes]
     std::vector<float>   up_f;       // split-band up activations [n_pairs, Fx] when RB < 256 for q8_K
@@ -25,11 +28,16 @@ struct CpuIqMoeScratch {
     std::vector<int32_t> tok_slots;  // [n_pairs]
 };
 
+// Optional prefill-only RAM view. Input slots must stay immutable for the
+// lifetime of the scratch object. Returns additional bytes allocated.
+size_t iq_prepare_prefill(thread_pool & pool, CpuIqMoeScratch & scratch, uint32_t type,
+                          const uint8_t * src, size_t stride, int experts);
+
 // Returns human-readable name of the active runtime-selected CPU IQ SIMD tier ("AVX2+FMA" or "scalar").
 const char * iq_cpu_tier_name();
 
-// Compares every IQ3_S CPU tier this machine supports (AVX-512 BW+VNNI, AVX-512 VBMI) bit for bit against the
-// AVX2 tier on synthetic blocks (1-4 tokens, zero-block skipping on and off, odd row ranges). Returns the number of
+// Compares every Maya-S CPU tier this machine supports (AVX-512 BW+VNNI, AVX-512 VBMI) bit for bit against the
+// AVX2 tier on synthetic blocks (1-8 tokens, zero-block skipping on and off, odd row ranges). Returns the number of
 // mismatching outputs (0 = identical), or -1 when no AVX-512 tier is available. Prints details when verbose.
 int iq_cpu_tier_selftest(bool verbose);
 

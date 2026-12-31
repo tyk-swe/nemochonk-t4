@@ -265,6 +265,17 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
     // step at a time so that each row follows the draft drawn before it; the row's distribution is the draft's q
     // and the head's confidence in its top token (what draft() measures p_min against) is the same floor as there.
     if (q.q_smp != nullptr && q.rng != nullptr) {
+        // On the T4 every further draft incurs a head step and another
+        // verification row. Decide whether to continue using this draft's
+        // own probabilities, without consulting timings or target logits.
+        auto floor = [&](int32_t i) {
+            if (!q.t4_conf) { return sampled_mtp_step_min_p(i, q.p_min, q.progressive_conf); }
+            constexpr float p[] = {0.32f, 0.55f, 0.70f, 0.90f};
+            return p[std::min<int32_t>(3, i)];
+        };
+        auto stop = [&](int32_t i, float p_top, float sampled) {
+            return q.t4_conf && i + 1 >= q.n_free && (p_top < 0.64f || sampled < 0.72f);
+        };
         if (q.q_smp->nucleus_eligible()) {
             std::vector<std::pair<int32_t, double>> dist;
             int32_t tok = last;
@@ -280,7 +291,7 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
                 }
                 ++out.steps_run;
                 any_step = true;
-                const float eff_p_min = sampled_mtp_step_min_p(i, q.p_min, q.progressive_conf);
+                const float eff_p_min = floor(i);
                 if (i >= q.n_free && p_top < eff_p_min) {
                     break;
                 }
@@ -300,6 +311,7 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
                 c *= sp;
                 out.cum.push_back(c);
                 tok = d;
+                if (stop(i, p_top, sp)) { break; }
             }
             if (nuc_ok && any_step) {
                 return;
@@ -319,7 +331,7 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
             }
             ++out.steps_run;
             rows = true;
-            const float eff_p_min = sampled_mtp_step_min_p(i, q.p_min, q.progressive_conf);
+            const float eff_p_min = floor(i);
             if (i >= q.n_free && p_top < eff_p_min) {
                 break;
             }
@@ -340,6 +352,7 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
             c *= sp;
             out.cum.push_back(c);
             tok = d;
+            if (stop(i, p_top, sp)) { break; }
         }
         if (rows) {
             return;  // the head gave its rows: the drafts are drawn from q
@@ -770,21 +783,108 @@ void draft_vocab::index() {
     }
 }
 
+// Approximate Tekken's pre-tokenization for the ASCII text commonly
+// copied into tool arguments. The leading space or punctuation may belong
+// to a word. Numeric groups of three are counted from the right. Non-ASCII
+// bytes stay together, with the existing byte vocabulary as a fallback.
+static size_t draft_piece_size(const char * s, size_t n) {
+    auto digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+    auto upper = [](unsigned char c) { return c >= 'A' && c <= 'Z'; };
+    auto lower = [](unsigned char c) { return (c >= 'a' && c <= 'z') || c >= 128; };
+    auto word = [&](unsigned char c) { return upper(c) || lower(c); };
+    auto space = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    auto punct = [&](unsigned char c) { return !word(c) && !digit(c) && !space(c); };
+    const bool leads = !digit(s[0]) && s[0] != '\r' && s[0] != '\n';
+    if (word(s[0]) || (n > 1 && leads && word(s[1]))) {
+        size_t i = word(s[0]) ? 0 : 1;
+        while (i < n && upper(s[i])) { ++i; }
+        while (i < n && lower(s[i])) { ++i; }
+        return i;
+    }
+    size_t i = 1;
+    if (digit(s[0])) {
+        while (i < n && digit(s[i])) { ++i; }
+        return (i - 1) % 3 + 1;
+    }
+    if (punct(s[0]) || (s[0] == ' ' && n > 1 && punct(s[1]))) {
+        while (i < n && punct(s[i])) { ++i; }
+        return i;
+    }
+    while (i < n && space(s[i])) { ++i; }
+    return i < n && i > 1 ? i - 1 : i;
+}
+
+// A lookup proposal never writes a token by itself. Use the vocabulary
+// ID as a cheap rank estimate inside short pieces; target verification
+// handles any difference from the tokenizer's full merge table.
 void draft_vocab::encode(const char * s, size_t n, int32_t n_max, std::vector<int32_t> & out) const {
+    constexpr int missing = std::numeric_limits<int32_t>::max();
+    constexpr int cap = 112;
+    auto find = [&](const char * src, size_t len) {
+        const auto it = ids_.find(std::string_view(src, len));
+        return it == ids_.end() ? missing : it->second;
+    };
     size_t p = 0;
-    for (int32_t k = 0; k < n_max && p < n; ++k) {
-        size_t l = std::min(max_len_, n - p);
-        for (; l > 0; --l) {
-            const auto it = ids_.find(std::string_view(s + p, l));
-            if (it != ids_.end()) {
-                out.push_back(it->second);
-                break;
+    while (p < n && n_max > 0) {
+        const size_t size = match_bytes ? draft_piece_size(s + p, n - p) : 0;
+        if (size == 0 || size > cap) {
+            // Keep the original longest-match path for ordinary lookup and
+            // for long runs. Bound the local merge work on arbitrary text.
+            size_t l = std::min(max_len_, n - p);
+            for (; l > 0; --l) {
+                const int id = find(s + p, l);
+                if (id != missing) {
+                    out.push_back(id);
+                    --n_max;
+                    break;
+                }
             }
+            if (l == 0) { return; }
+            p += l;
+            continue;
         }
-        if (l == 0) {
-            return;
+        const char * piece = s + p;
+        p += size;
+        const int whole = find(piece, size);
+        if (whole != missing) {
+            out.push_back(whole);
+            --n_max;
+            continue;
         }
-        p += l;
+        // Keep links to the next byte group. A merge affects just the
+        // two ranks on either side of the removed boundary.
+        int next[cap], rank[cap], id[cap];
+        const int count = (int) size;
+        auto update = [&](int i) {
+            const int j = next[i];
+            rank[i] = j == count ? missing : find(piece + i, next[j] - i);
+        };
+        for (int i = count - 1; i >= 0; --i) {
+            next[i] = i + 1;
+            id[i] = find(piece + i, 1);
+            update(i);
+        }
+        for (;;) {
+            int pos = -1, prev = -1, last = -1, best = missing;
+            for (int i = 0; i < count; i = next[i]) {
+                if (rank[i] < best) {
+                    best = rank[i];
+                    pos = i;
+                    prev = last;
+                }
+                last = i;
+            }
+            if (pos < 0) { break; }
+            id[pos] = best;
+            next[pos] = next[next[pos]];
+            update(pos);
+            if (prev >= 0) { update(prev); }
+        }
+        for (int i = 0; i < count && n_max > 0; i = next[i]) {
+            if (id[i] == missing) { return; }
+            out.push_back(id[i]);
+            --n_max;
+        }
     }
 }
 
@@ -859,11 +959,12 @@ void json_lookup::wrote() {
 }
 
 void json_lookup::ubyte(uint8_t b) {
-    if (n_tail_ < 8) {
+    const int cap = v_->match_bytes ? (int) sizeof(tail_) : 8;
+    if (n_tail_ < cap) {
         tail_[n_tail_++] = b;
     } else {
-        std::copy(tail_ + 1, tail_ + 8, tail_);
-        tail_[7] = b;
+        std::copy(tail_ + 1, tail_ + cap, tail_);
+        tail_[cap - 1] = b;
     }
     if (anchor_ >= 0) {
         if ((uint64_t) anchor_ < text_.size() && (uint8_t) text_[(size_t) anchor_] == b) {
@@ -942,6 +1043,35 @@ bool json_lookup::propose(int64_t lk_pos, int32_t lk_match, int32_t n_max, std::
     out.clear();
     if (!in_string() || part_ > 1 || n_max <= 0) {
         return false;
+    }
+    // Escaping a quote or newline can remove every token-level match to
+    // a source file. Look for the unescaped suffix in the preceding text,
+    // excluding the string being written. Bound both the search and the
+    // number of candidate sites inspected in repetitive files.
+    constexpr int suffix = 12;
+    if (v_->match_bytes && anchor_ < 0 && part_ == 0 && n_tail_ >= suffix &&
+        str_tok_ >= 0 && (size_t) str_tok_ < off_.size()) {
+        const size_t end = (size_t) off_[(size_t) str_tok_];
+        const size_t start = end - std::min<size_t>(end, 256u * 1024u);
+        const std::string_view text(text_.data() + start, end - start);
+        const std::string_view tail(reinterpret_cast<const char *>(tail_), (size_t) n_tail_);
+        const auto key = tail.substr(tail.size() - suffix);
+        size_t next = 0;
+        for (int i = 0; i < 128; ++i) {
+            const size_t pos = text.find(key, next);
+            if (pos == std::string_view::npos || pos + suffix >= text.size()) { break; }
+            next = pos + 1;
+            const size_t after = pos + suffix;
+            size_t len = suffix;
+            while (len < after && len < tail.size() && text[after - len - 1] == tail[tail.size() - len - 1]) {
+                ++len;
+            }
+            if ((int64_t) len >= run_) {
+                run_ = (int64_t) len;
+                anchor_ = (int64_t) (start + after);
+                if (len >= 48) { break; }
+            }
+        }
     }
     if (anchor_ < 0 && part_ == 0 && lk_pos >= 0 && lk_pos < str_tok_ && (size_t) lk_pos + 1 < off_.size() &&
         n_tail_ > 0) {
@@ -2119,6 +2249,8 @@ bool spec_decoder::prepare_ask() {
                 draft_query qm = q;
                 const bool is_repeatable = (pol_ != nullptr && pol_->repeatable());
                 qm.progressive_conf = dp_.progressive_conf && !dp_.min_p_explicit && !is_repeatable;
+                qm.t4_conf = dp_.t4_conf && adaptive_ && !is_repeatable && !qm.progressive_conf &&
+                             !dp_.window_explicit && !dp_.min_p_explicit && mtp_ask_cap_ <= 0;
                 if (use_pol) {
                     const int k_cap = pol_->plan_mtp_ask(n, dp_.n_min);
                     // Combine platform ceiling k_cap with local burst momentum n_cur_ so hard tokens stay at 1-2

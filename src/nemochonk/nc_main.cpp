@@ -1306,6 +1306,7 @@ int run(int argc, char ** argv) {
     so.draft.min_p_explicit = a.spec_min_p_given;
     so.draft.adaptive = (env_i64("MAYA_NC_DRAFT_POLICY", 0, 1, 1) != 0);
     so.draft.progressive_conf = !repeatable && (env_i64("MAYA_NC_DRAFT_PROG_CONF", 0, 1, 0) != 0);
+    so.draft.t4_conf = !repeatable && (env_i64("MAYA_NC_DRAFT_T4", 0, 1, 0) != 0);
     so.repeatable = repeatable;
     const int64_t env_spec_max = env_i64("MAYA_NC_SPEC_MAX", 1, nc::SPEC_MAX, 0);
     if (env_spec_max > 0) {
@@ -1320,6 +1321,7 @@ int run(int argc, char ** argv) {
     so.snapshot_bytes = (uint64_t) mib_val << 20;
     so.snapshot_every = every;
     so.snapshot_written = written;
+    so.snapshot_tail = env_i64("MAYA_NC_SNAPSHOT_TAIL", 0, 4096, 0);
     so.keep_max = keep_on ? keep_cap : 0;
     so.keep_bytes = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
     so.keep_min = keep_min;
@@ -1368,19 +1370,21 @@ int run(int argc, char ** argv) {
     }
     // MAYA_NC_LOOKUP_JSON=1: the prompt lookup follows text copied into a JSON string of a tool call's arguments
     static nc::draft_vocab lookup_vocab;
-    if (env_i64("MAYA_NC_LOOKUP_JSON", 0, 1, 0) == 1 && so.draft.lookup) {
+    const int lookup_json = (int) env_i64("MAYA_NC_LOOKUP_JSON", 0, 2, 0);
+    if (lookup_json && so.draft.lookup) {
         std::vector<uint32_t> ty;
         std::vector<int32_t>  types;
         if (m->file().get_arr("tokenizer.ggml.token_type", ty)) {
             types.assign(ty.begin(), ty.end());
         }
         if (vf.model == "gpt2" && lookup_vocab.from_gguf(vf.tokens, types, "[ARGS]")) {
+            lookup_vocab.match_bytes = lookup_json == 2;
             so.lookup_vocab = &lookup_vocab;
-            say(strf("maya-nemochonk: lookup through JSON escaping on (MAYA_NC_LOOKUP_JSON=1): inside a tool call's "
+            say(strf("maya-nemochonk: lookup through JSON escaping on (MAYA_NC_LOOKUP_JSON=%d): inside a tool call's "
                      "string arguments the prompt lookup proposes the copied text's continuation escaped (arguments "
-                     "token %d)", (int) lookup_vocab.args_id));
+                     "token %d)", lookup_json, (int) lookup_vocab.args_id));
         } else {
-            say("maya-nemochonk: WARNING - MAYA_NC_LOOKUP_JSON=1 needs a byte-level vocabulary (tokenizer.ggml.model "
+            say("maya-nemochonk: WARNING - MAYA_NC_LOOKUP_JSON needs a byte-level vocabulary (tokenizer.ggml.model "
                 "gpt2) with token types and an [ARGS] token: off");
         }
     }

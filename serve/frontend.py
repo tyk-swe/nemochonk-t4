@@ -662,6 +662,13 @@ class LiteralMemo:
 
     def __init__(self, tags: dict[str, str], cap: int = 48_000_000):
         self.tags, self.own = tags, {t: v for t, v in tags.items() if t not in CALL_TAGS}
+        # Most Tekken controls are reserved <SPECIAL...> tokens. One
+        # prefix search skips hundreds of full scans of each tool result.
+        # The private-use marks cannot introduce the missing prefix.
+        self.common = None
+        if len(tags) > 128 and all(len(m) == 1 and ord(m) >= LITERAL_MARK0 for m in tags.values()):
+            self.common = tuple({t: v for t, v in d.items() if not t.startswith("<SPECIAL")}
+                                for d in (self.tags, self.own))
         self.cap, self.chars = cap, 0
         self.new, self.old = ({}, {}), ({}, {})
 
@@ -670,7 +677,10 @@ class LiteralMemo:
         if hit is None:
             hit = self.old[kind].get(text)
             if hit is None:
-                out = _mark(text, self.own if kind else self.tags)
+                tags = self.own if kind else self.tags
+                if self.common is not None and "<SPECIAL" not in text:
+                    tags = self.common[kind]
+                out = _mark(text, tags)
                 hit = _SAME if out is text else out
             self.new[kind][text] = hit
             self.chars += len(text)

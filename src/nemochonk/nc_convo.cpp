@@ -744,6 +744,18 @@ struct convo::impl {
             }
         }
 
+        // A revision of a trailing instruction can reveal a better restore
+        // point than either fixed offset. Compare before trimming the old
+        // suffix. A plain append needs no split. Keep the canonical shared
+        // plan independent of request order, and respect explicit tails.
+        int64_t branch = 0;
+        if (o.tail_tokens > 0 && !o.share && mk.tail <= 0 && at_live >= 1024 && live_pics.empty() && pics.empty()) {
+            const int64_t end = std::min<int64_t>(n - 1, (int64_t) live.size());
+            int64_t       p   = at_live;
+            while (p < end && ids[(size_t) p] == live[(size_t) p]) { ++p; }
+            if (p < end && p - at_live >= 8 && n - p <= 512) { branch = p; }
+        }
+
         // bring the live sequence there
         if (at_live >= 0) {
             for (point & p : pts) {
@@ -784,7 +796,13 @@ struct convo::impl {
         if (reused > 0 && (reused == n - 1 || picture_here) && !have) {
             take_here(false, reused == n - 1, 3, canon_state);
         }
-        plan(ids, mk, reused, snap_at, picture_reuse_cap(live_pics, pics), pics);
+        if (branch > reused) {
+            convo_marks revised = mk;
+            revised.tail = branch;
+            plan(ids, revised, reused, snap_at, picture_reuse_cap(live_pics, pics), pics);
+        } else {
+            plan(ids, mk, reused, snap_at, picture_reuse_cap(live_pics, pics), pics);
+        }
         return reused;
     }
 
@@ -853,6 +871,17 @@ struct convo::impl {
         }
         if (mk.tail > 0) {
             want(mk.tail, false);  // (the server's tail=<pos>: a position of this prompt, as marks and shared are)
+        } else if (o.tail_tokens > 0 && (!pics || pics->empty()) &&
+                   n - std::max(sel_from, last) >= 1024 && n - o.tail_tokens > std::max(sel_from, last)) {
+            // A tool result or source file and a short changing instruction
+            // can share a single turn. Preserve a nearby rollback point
+            // without splitting ordinary short appends into extra batches.
+            want(n - o.tail_tokens, false);
+            // A longer change can cross the nearest point. Keep a second
+            // one four times farther back, inside the same new text span.
+            if (o.tail_tokens <= (n - std::max(sel_from, last) - 1) / 4) {
+                want(n - 4 * o.tail_tokens, false);
+            }
         }
         // Picture boundaries: the first differing picture, and every picture after it, so a later content or
         // position change can resume at that picture's start after a cold or truncated read.

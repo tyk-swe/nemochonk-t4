@@ -96,6 +96,7 @@ struct draft_params {
     // Opt-in progressive sampled MTP confidence schedule (MAYA_NC_DRAFT_PROG_CONF=1): off by default,
     // and never overrides explicit min_p or repeatable mode.
     bool    progressive_conf    = false;
+    bool    t4_conf             = false;
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
@@ -124,6 +125,7 @@ struct draft_query {
     sampler * q_smp            = nullptr;
     rng256 *  rng              = nullptr;
     bool      progressive_conf = false;  // opt-in step-dependent sampled MTP confidence schedule
+    bool      t4_conf          = false;  // stop sampled MTP early on uncertain coding continuations
 };
 
 // Effective per-step confidence threshold for sampled MTP drafting.
@@ -271,6 +273,7 @@ class lookup_drafter final : public drafter {
 
 // The vocabulary as bytes, and the token after which a tool call's JSON arguments follow.
 struct draft_vocab {
+    bool match_bytes = false;                // also find copies across JSON escape and BPE boundaries
     std::vector<std::string> bytes;         // per id: the token's bytes; empty: not ordinary text (a control token)
     int32_t                  args_id = -1;  // [ARGS] (-1: the model has none: nothing is followed)
 
@@ -326,7 +329,7 @@ class json_lookup {
     int64_t  run_     = 0;     // bytes the string has followed the source
     int      strikes_ = 0;     // anchors lost at an escape before any escape was followed
     bool     crossed_ = false;
-    uint8_t  tail_[8] = {};    // the string's last bytes, unescaped
+    uint8_t  tail_[64] = {};   // the string's last bytes, unescaped
     int      n_tail_  = 0;
     std::string esc_;          // (propose: the escaped continuation)
 };
