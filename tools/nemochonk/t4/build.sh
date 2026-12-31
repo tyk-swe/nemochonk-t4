@@ -3,8 +3,11 @@
 # Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")/../../.."
+if [[ -z ${CUDA_HOME:-} && ! -d /usr/local/cuda && -x $HOME/llm/toolkit/cuda/bin/nvcc ]]; then
+    CUDA_HOME=$HOME/llm/toolkit/cuda
+fi
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
-export PATH="$CUDA_HOME/bin:$PATH"
+export PATH="$CUDA_HOME/bin:$PATH:$HOME/llm/toolkit/cmake/bin"
 cmake -S . -B build-sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CUDA_ARCHITECTURES=75-real -DNC_CUDA_ARCHITECTURES=75-real \
     -DMAYA_ENABLE_CUDA=ON -DMAYA_NEMOCHONK_ONLY=ON \

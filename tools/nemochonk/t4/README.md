@@ -20,7 +20,7 @@ The 409,600-token limit includes the chat template, instructions, tools, history
 
 ## Verify
 
-Run these commands from the repository. The short Python test checks a tool call and the model's use of the tool result. The long test measures retrieval from a 400,000-token prompt made of repository files. It checks the templated count via `/tokenize` and the actual prompt usage via `/v1/chat/completions`. It also checks a follow-up, a branch at 409,344 tokens and rejection of an oversized prompt. These tests occupy the engine and change the active prompt cache.
+Run these commands from the repository. Use `../venv/bin/python tools/nemochonk/t4/test_profile.py` for an offline check of the configuration and calibration files. The short Python API test checks a tool call and the model's use of the tool result. The long test measures retrieval from a 400,000-token prompt made of repository files. It checks the templated count via `/tokenize` and the actual prompt usage via `/v1/chat/completions`. It also checks a follow-up, a branch at 409,344 tokens and rejection of an oversized prompt. These tests occupy the engine and change the active prompt cache.
 
 ```sh
 maya-t4 status

@@ -27,12 +27,15 @@ git clone https://github.com/tyk-swe/nemochonk-t4.git
 cd nemochonk-t4
 python3 -m venv ../venv
 ../venv/bin/python -m pip install -r tools/nemochonk/t4/requirements.txt
+../venv/bin/python tools/nemochonk/t4/test_profile.py
 
 export CUDA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"
 tools/nemochonk/t4/build.sh
 ```
 
-If your toolkit lives elsewhere, set `CUDA_HOME` to its root and add its `bin` directory to `PATH` before building. Keep `CUDA_HOME` exported when starting the engine. The launcher defaults to `/usr/local/cuda`. Set `JOBS=4` before the build command if compilation runs low on memory. The build also runs CPU tier and vision-prefix tests.
+The profile tests run without a GPU or model download. They check the OMP and engine settings, calibration files and model checksum handling.
+
+If your toolkit lives elsewhere, set `CUDA_HOME` to its root and add its `bin` directory to `PATH` before building. Keep `CUDA_HOME` exported when starting the engine. The launcher defaults to `/usr/local/cuda`. If that directory is absent, it also recognizes a user installation under `~/llm/toolkit/cuda`. Set `JOBS=4` before the build command if compilation runs low on memory. The build also runs CPU tier and vision-prefix tests.
 
 ## Prepare Maya-S
 

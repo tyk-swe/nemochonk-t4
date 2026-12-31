@@ -13,6 +13,10 @@ url=http://127.0.0.1:$port/v1
 session=maya-t4
 notice='Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya'
 mkdir -p "$run"
+if [[ -z ${CUDA_HOME:-} && ! -d /usr/local/cuda && -x $HOME/llm/toolkit/cuda/bin/nvcc ]]; then
+    CUDA_HOME=$HOME/llm/toolkit/cuda
+fi
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 
 server_ready() {
     curl --noproxy '*' --max-time 3 -fsS "$url/models" 2>/dev/null | python3 -c '
@@ -28,7 +32,7 @@ running_session() { tmux has-session -t "=$session" 2>/dev/null; }
 start_server() {
     if server_ready; then return; fi
     if ! running_session; then
-        tmux new-session -d -s "$session" -c "$root" -e "CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}" "$self" _serve
+        tmux new-session -d -s "$session" -c "$root" -e "CUDA_HOME=$CUDA_HOME" "$self" _serve
     fi
     echo 'Loading Maya-S on the T4…' >&2
     for ((i=0;i<300;i++)); do
@@ -64,7 +68,6 @@ case "$cmd" in
         cd "$root"
         exec >>"$run/server.log" 2>&1
         echo "$notice"
-        export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
         export LD_LIBRARY_PATH="$CUDA_HOME/lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
         "$home/venv/bin/python" "$dir/configure.py"
         exec "$home/venv/bin/python" -u serve/server.py --engine maya --config "$run/live.json" \
