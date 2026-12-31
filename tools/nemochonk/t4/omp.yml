@@ -1,0 +1,6 @@
+# Keep a 400k request and its tool results together on the single local slot.
+compaction:
+  thresholdTokens: 405504
+  reserveTokens: 4096
+  asyncEnabled: false
+  idleThresholdTokens: 405504

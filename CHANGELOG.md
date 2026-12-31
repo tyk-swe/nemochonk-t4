@@ -1,5 +1,19 @@
 # Changelog
 
+## NemoChonk T4 fork · 2026-12-31
+
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+- Added SM75 expert kernels, resident Q8 sparse attention and Xeon expert packing and scheduling.
+- Calibrated native MTP, prompt lookup, conversation reuse and the OMP compaction settings for a 409,600-token context.
+- Added a [T4 installation guide](tools/nemochonk/t4/INSTALL.md), local launchers, calibrated profiles and [verified performance measurements](tools/nemochonk/t4/RESULTS.md).
+
+### Upstream release history
+
+The entries below describe the base project. Use the [T4 rebuild instructions](tools/nemochonk/t4/README.md#rebuild-after-a-change) for this fork.
+
 Every release is on GitHub (Releases) with these notes; every published change moves the last number. Update: the
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.

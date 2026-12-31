@@ -1,0 +1,9 @@
+# Python 3.11+ for prepare.py, the loopback server, and verification
+Jinja2>=3.1.6,<4
+jsonschema>=4.18,<5
+numpy>=1.26,<3
+psutil>=5.9
+PyYAML>=6,<7
+regex>=2024.11.6
+requests>=2.32,<3
+tqdm>=4.65,<5

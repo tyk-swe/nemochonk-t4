@@ -26,3 +26,7 @@ data/glm-dsa/** -text
 
 # the built-in chat template is hashed byte for byte (q4_check, tests/qwen4moe/test_check_file.cpp)
 tools/qwen4/chat_template.jinja -text
+
+# T4 expert frequency counters and ordered token IDs are binary.
+tools/nemochonk/t4/profiles/*.eprof binary
+tools/nemochonk/t4/profiles/*.bin binary

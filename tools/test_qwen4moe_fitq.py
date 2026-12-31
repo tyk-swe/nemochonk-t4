@@ -872,7 +872,7 @@ class Docs(unittest.TestCase):
     recommended and names no PC of ours."""
 
     def test_readme_and_docs(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        readme = (ROOT / "README.upstream.md").read_text(encoding="utf-8")
         if not S.FITQ_LIVE:                            # (the README's row goes in with the switch, the release commit)
             self.assertNotIn("qwen4-fitq-4.0bpw", readme)
         else:

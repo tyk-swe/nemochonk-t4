@@ -1,0 +1,21 @@
+providers:
+  maya:
+    baseUrl: http://127.0.0.1:8082/v1
+    api: openai-completions
+    apiKey: local-maya
+    models:
+      - id: mistral-maya-s
+        name: Mistral 5 Nano Maya-S (local T4)
+        reasoning: true
+        thinking: {mode: effort, efforts: [low, high, max]}
+        input: [text]
+        contextWindow: 409600
+        maxTokens: 16384
+        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
+        compat:
+          thinkingFormat: openai
+          supportsReasoningEffort: true
+          reasoningContentField: reasoning_content
+          supportsDeveloperRole: false
+          supportsStore: false
+          maxTokensField: max_tokens

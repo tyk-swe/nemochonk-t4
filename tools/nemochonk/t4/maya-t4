@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
+set -euo pipefail
+umask 077
+self=$(realpath "$0")
+dir=$(dirname "$self")
+root=$(realpath "$dir/../../..")
+home=$(dirname "$root")
+run=$home/run
+port=8082
+model=mistral-maya-s
+url=http://127.0.0.1:$port/v1
+session=maya-t4
+notice='Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya'
+mkdir -p "$run"
+
+server_ready() {
+    curl --noproxy '*' --max-time 3 -fsS "$url/models" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    ok = any(m.get("id") == "mistral-maya-s" and m.get("context_length") == 409600 and
+             m.get("status", {}).get("value") == "loaded" for m in json.load(sys.stdin)["data"])
+except (ValueError, TypeError, KeyError):
+    ok = False
+sys.exit(0 if ok else 1)'
+}
+running_session() { tmux has-session -t "=$session" 2>/dev/null; }
+start_server() {
+    if server_ready; then return; fi
+    if ! running_session; then
+        tmux new-session -d -s "$session" -c "$root" -e "CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}" "$self" _serve
+    fi
+    echo 'Loading Maya-S on the T4…' >&2
+    for ((i=0;i<300;i++)); do
+        if server_ready; then return; fi
+        if ! running_session; then break; fi
+        sleep 1
+    done
+    tail -n 20 "$run/server.log" >&2
+    return 1
+}
+stop_server() {
+    if ! running_session; then return; fi
+    local pid
+    pid=$(tmux list-panes -t "$session" -F '#{pane_pid}')
+    if [[ $pid =~ ^[0-9]+$ && $(ps -p "$pid" -o args=) == *"serve/server.py --engine maya --config $run/live.json"* ]]; then
+        kill -TERM "$pid"
+        for ((i=0;i<100;i++)); do
+            if ! running_session; then return; fi
+            sleep 1
+        done
+        echo "Maya is still stopping. See $run/server.log" >&2
+    else
+        echo 'Session owner could not be verified. Leaving it alone.' >&2
+    fi
+    return 1
+}
+
+cmd=${1:-status}
+if [[ $(basename "$0") == omp-maya ]]; then cmd=omp
+elif (( $# )); then shift; fi
+case "$cmd" in
+    _serve)
+        cd "$root"
+        exec >>"$run/server.log" 2>&1
+        echo "$notice"
+        export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+        export LD_LIBRARY_PATH="$CUDA_HOME/lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+        "$home/venv/bin/python" "$dir/configure.py"
+        exec "$home/venv/bin/python" -u serve/server.py --engine maya --config "$run/live.json" \
+            --port "$port" --host 127.0.0.1
+        ;;
+    start|restart)
+        if [[ $cmd == restart ]]; then stop_server; fi
+        start_server
+        echo "$notice"
+        echo "$url   $model   409600 tokens"
+        ;;
+    status)
+        echo "$notice"
+        if server_ready; then echo "$url   $model   409600 tokens"
+        elif running_session; then echo "Loading or stopping, see $run/server.log"; exit 2
+        else echo 'Stopped'; exit 1; fi
+        ;;
+    stop) stop_server ;;
+    logs) tail -n 30 -F "$run/engine.log" ;;
+    stats)
+        if ! server_ready; then echo 'Maya is not loaded.' >&2; exit 1; fi
+        echo "$notice"
+        exec "$home/venv/bin/python" "$dir/stats.py" "$@"
+        ;;
+    omp)
+        start_server
+        defaults=(--thinking low)
+        for arg in "$@"; do
+            case $arg in --thinking|--thinking=*) defaults=();; esac
+        done
+        exec omp --offline --config "$dir/omp.yml" --model "maya/$model" "${defaults[@]}" "$@"
+        ;;
+    --version|--help|help|-h)
+        echo "$notice"
+        echo 'maya-t4 start|status|stop|restart|logs|stats [--last N]|omp [OMP options]'
+        ;;
+    *) echo "Unknown command $cmd" >&2; exit 2 ;;
+esac

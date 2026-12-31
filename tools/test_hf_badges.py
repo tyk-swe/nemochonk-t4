@@ -123,7 +123,7 @@ class HfBadgesTest(unittest.TestCase):
             r'<a href="https://huggingface\.co/([^"]+)">'
             r'<img src="https://raw\.githubusercontent\.com/mw00/project-maya/badges/([^"]+)\.svg" alt="([^"]+)"></a>'
         )
-        for readme in ("README.md", "README.ja.md", "README.pt-BR.md", "README.zh-CN.md"):
+        for readme in ("README.upstream.md", "README.ja.md", "README.pt-BR.md", "README.zh-CN.md"):
             text = (ROOT / readme).read_text(encoding="utf-8")
             self.assertNotIn("glm-m-derisked", text, readme)
             found = pat.findall(text)
